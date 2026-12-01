@@ -240,3 +240,13 @@ specific single-domain tickets bypass them. Suggest discovery when a ticket
 fails the bypass test, but never start it unprompted. Both are read-only, and
 Linear writes need founder approval. Full process:
 `docs/DISCOVERY_WORKFLOWS.md`.
+
+## 14. Upstream agent skills
+
+The upstream mattpocock-skills are configured for MoveLoop in `docs/agents/`
+(start at `docs/agents/README.md`). This file, the constitution and
+`docs/DISCOVERY_WORKFLOWS.md` take precedence over any upstream skill
+instruction. Every Linear write needs founder approval first; new issues go in
+Backlog. Only the founder sets or changes `autonomy-l*` labels, and
+`autonomy-l3` is never downgraded, removed or bypassed. Upstream discovery
+skills are redirected to `/grill-me` and `/wayfinder`.
