@@ -230,3 +230,13 @@ key decisions · checks run with actual results · checks not run and why ·
 security/privacy impact · financial impact · database impact (migrations,
 applied or not) · env/config needed (names only) · risks/open issues ·
 unrelated findings · ready for review? · human decisions needed.
+
+## 13. Discovery workflows (Grill Me and Wayfinder)
+
+For new features, ambiguous or cross-domain work, likely L3 areas, or work
+needing several tickets, use `/grill-me` (requirements) and then `/wayfinder`
+(planning and Linear tickets). Clear L1 tickets, bugs with a reproduction and
+specific single-domain tickets bypass them. Suggest discovery when a ticket
+fails the bypass test, but never start it unprompted. Both are read-only, and
+Linear writes need founder approval. Full process:
+`docs/DISCOVERY_WORKFLOWS.md`.
