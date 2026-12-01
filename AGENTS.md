@@ -186,9 +186,11 @@ founder retains review and merge control.
   plus relevant read-only or `-local` `scripts/verify-*` scripts.
 - `*-development.ts --execute` verifiers write to the Development database:
   L3, approval required.
-- The lint/type/build baseline is not yet recorded. Pre-existing failures
-  are not regressions: compare against the base commit (a fresh worktree
-  at the base is allowed) and report new vs pre-existing separately.
+- The lint baseline is recorded in `docs/LINT_BASELINE.md`; type-check and
+  build baselines are not yet recorded. Pre-existing failures are not
+  regressions: compare against that baseline or the base commit (a fresh
+  worktree at the base is allowed) and report new vs pre-existing
+  separately.
 - For data-access changes, state who must be allowed and who must be
   refused (anon, unrelated user, counterparty/viewer, other-branch EA,
   legitimate actor) and how you checked.

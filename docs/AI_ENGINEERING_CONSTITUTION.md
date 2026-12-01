@@ -426,14 +426,17 @@ read-only/`-local` verifiers. `*-development.ts --execute` verifiers write
 to the Development (and possibly Stage) database: L3. Verifiers need a
 `.env.local`; if absent in the worktree, report them as not run.
 
-### 9.3 Baseline — ⚑ PENDING
-The lint/type/build baseline has not been recorded. Until it is:
+### 9.3 Baselines — lint recorded; type-check and build ⚑ PENDING
+The lint baseline is recorded in `docs/LINT_BASELINE.md` (MOV-5, at
+`f5893408`), including how to tell pre-existing problems from regressions.
+Type-check and build baselines have not been recorded. For every check:
 - pre-existing failures are not regressions and are not fixed in passing;
 - to classify, run the same check at the base commit (a temporary
   worktree is permitted) or confirm the failure lies outside changed code;
 - report new and pre-existing failures separately.
 
-Recommended: record the baseline once on the confirmed base branch.
+Recommended: record type-check and build baselines on the confirmed base
+branch, and re-record the lint baseline when lint tooling versions change.
 
 ### 9.4 Permission testing
 For data-access changes, state expected allow/deny for: anonymous user,
@@ -593,8 +596,9 @@ founder resolves it and this document is re-versioned.
    agent to remove clean worktrees it created itself (§2.4).
 5. **Linear** — team prefix, branch-name format, agent access, and what
    counts as an approved task meanwhile (§3.1).
-6. **Lint/type/build baseline** — who records it, on which commit, where
-   (§9.3).
+6. **Type-check and build baselines** — who records them, on which commit,
+   where (§9.3). Lint baseline: **Resolved** — `docs/LINT_BASELINE.md`
+   (MOV-5).
 7. **`AGENTS.md` regeneration** — commit the `next dev` block once, or
    tolerate the recurring change (§2.6).
 8. **Approvers** — founder only, or named delegates for L2/L3.
