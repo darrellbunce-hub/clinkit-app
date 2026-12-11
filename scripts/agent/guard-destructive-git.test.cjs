@@ -29,6 +29,36 @@ const BLOCKED = [
   'git push origin HEAD:main',
   'git push origin feat/x:refs/heads/staging-test',
   'git push -u origin HEAD:staging-test',
+  'git push origin HEAD:refs/heads/Main',
+  'git push origin HEAD:refs/heads/main feat/x:feat/x',
+  // push: implicit or ambiguous destinations (review item 1)
+  'git push',
+  'git push -u',
+  'git push origin',
+  'git push -u origin',
+  'git push origin HEAD',
+  'git push origin feat/x',
+  'git push -u origin docs/founder-20261210-agent-workflow',
+  'git push origin --tags',
+  'git push origin HEAD:',
+  'git push origin HEAD:HEAD',
+  'git push origin feat/x:@{upstream}',
+  'git push origin a:b:c',
+  'git push origin "refs/heads/*:refs/heads/*"',
+  'git push origin HEAD:refs/remotes/origin/feat/x',
+  'git push --repo=origin HEAD:refs/heads/feat/x',
+  'git push --repo origin HEAD:refs/heads/feat/x',
+  // line continuations (review item 2)
+  'git \\\n  reset --hard',
+  'git \\\r\n  reset --hard',
+  'git \\  \n  reset --hard',
+  'git push \\\n  origin \\\n  HEAD:main',
+  'git push origin \\\n  --force HEAD:refs/heads/feat/x',
+  'git `\n  reset --hard',
+  'git `\r\n  reset --hard',
+  'git push origin `\n  --force HEAD:refs/heads/feat/x',
+  'git -C ../repo `\n  stash',
+  'bash -c "git \\\n reset --hard"',
   // reset / clean / restore
   'git reset --hard',
   'git reset HEAD~1',
@@ -110,10 +140,18 @@ const ALLOWED = [
   'git add docs/agents/README.md AGENTS.md',
   'git commit -F C:/tmp/msg.txt',
   'git commit -m "docs: update agent workflow"',
-  'git push -u origin docs/founder-20261210-agent-workflow',
-  'git push origin feat/x',
-  'git push origin HEAD',
+  'git push -u origin HEAD:refs/heads/docs/founder-20261210-agent-workflow',
+  'git push origin HEAD:refs/heads/feat/x',
   'git push origin HEAD:feat/x',
+  'git push origin feat/x:feat/x',
+  'git push origin refs/heads/feat/x:refs/heads/feat/x',
+  'git push origin HEAD:refs/heads/feat/main-cleanup',
+  'git push origin HEAD:refs/heads/feat/x HEAD:refs/heads/feat/y',
+  'git push origin v1.0.0:refs/tags/v1.0.0',
+  'git push origin `\n  HEAD:refs/heads/feat/x',
+  'git push origin \\\n  HEAD:refs/heads/feat/x',
+  'git log \\\n  --oneline -5',
+  'git log `\n  --oneline -5',
   'git stash list',
   'git stash show -p stash@{0}',
   'git checkout -b feat/x',
@@ -135,7 +173,6 @@ const ALLOWED = [
   'Get-FileHash -Algorithm SHA256 file.txt',
   'echo resetting the cache',
   'ls digit reset',
-  '',
 ];
 
 for (const cmd of BLOCKED) {
@@ -176,8 +213,56 @@ test('hook process exits 0 for an allowed call', () => {
   assert.equal(r.stderr, '');
 });
 
-test('hook process exits 0 when there is no command', () => {
-  const r = runHook(JSON.stringify({ tool_name: 'Bash', tool_input: {} }));
+// Review item 5: a shell tool call without a usable command is blocked.
+const BAD_PAYLOADS = {
+  'missing tool_input': { tool_name: 'Bash' },
+  'null tool_input': { tool_name: 'Bash', tool_input: null },
+  'tool_input as a string': { tool_name: 'Bash', tool_input: 'git status' },
+  'missing command': { tool_name: 'Bash', tool_input: {} },
+  'command under another key': { tool_name: 'PowerShell', tool_input: { cmd: 'git status' } },
+  'null command': { tool_name: 'Bash', tool_input: { command: null } },
+  'numeric command': { tool_name: 'Bash', tool_input: { command: 42 } },
+  'array command': { tool_name: 'Bash', tool_input: { command: ['git', 'reset'] } },
+  'empty command': { tool_name: 'Bash', tool_input: { command: '' } },
+  'blank command': { tool_name: 'mcp__terminal__run_in_terminal', tool_input: { command: '  \n ' } },
+  'payload is an array': [],
+  'payload is null': null,
+};
+
+for (const [name, payload] of Object.entries(BAD_PAYLOADS)) {
+  test(`hook process fails closed: ${name}`, () => {
+    const r = runHook(JSON.stringify(payload));
+    assert.equal(r.status, 2);
+    assert.match(r.stderr, /Blocked by the MoveLoop safety hook: safety hook could not read the tool call/);
+  });
+}
+
+test('hook process exits 0 for a harmless PowerShell command', () => {
+  const r = runHook(JSON.stringify({ tool_name: 'PowerShell', tool_input: { command: 'Get-ChildItem' } }));
+  assert.equal(r.status, 0);
+  assert.equal(r.stderr, '');
+});
+
+test('hook process blocks a Bash line continuation', () => {
+  const r = runHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git \\\n  reset --hard' } }));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /git reset is blocked/);
+});
+
+test('hook process blocks a PowerShell backtick continuation', () => {
+  const r = runHook(JSON.stringify({ tool_name: 'PowerShell', tool_input: { command: 'git `\r\n  reset --hard' } }));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /git reset is blocked/);
+});
+
+test('hook process blocks an implicit push destination', () => {
+  const r = runHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push origin HEAD' } }));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /explicit source:destination refspec/);
+});
+
+test('hook process allows an explicit safe push refspec', () => {
+  const r = runHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:refs/heads/feat/x' } }));
   assert.equal(r.status, 0);
 });
 

@@ -9,7 +9,7 @@ full, including to anything the hook cannot see.
 
 | Command | Blocked forms |
 |---|---|
-| `git push` | `--force`, `--force-with-lease`, `--force-if-includes`, `-f`, `--mirror`, `--all`, `--delete`, `-d`, `--prune`; a `+refspec`; a `:branch` deletion; any push whose target is `main` or `staging-test` |
+| `git push` | `--force`, `--force-with-lease`, `--force-if-includes`, `-f`, `--mirror`, `--all`, `--delete`, `-d`, `--prune`, `--repo`; a `+refspec`; a `:branch` deletion; a wildcard refspec; any push whose destination is `main` or `staging-test`; **any push whose destination is not written out** (see below) |
 | `git reset` | every form |
 | `git clean` | every form, including `-n` |
 | `git restore` | every form |
@@ -20,10 +20,33 @@ full, including to anything the hook cannot see.
 | `git worktree` | `remove`, `prune`, `move` |
 | `gh pr merge` | every form, and `gh api` calls to a `/merge` endpoint |
 
+### Pushes must name their destination
+
+A push is allowed only when the remote and every destination are written in the
+command, as `source:destination` refspecs whose destination is a branch or tag
+other than `main` or `staging-test`:
+
+```
+git push origin HEAD:refs/heads/<your-branch>
+git push -u origin HEAD:refs/heads/<your-branch>
+```
+
+`git push`, `git push origin`, `git push origin HEAD` and
+`git push origin <branch>` are blocked, because Git then picks the destination
+from `push.default`, the upstream or the current branch, which the hook cannot
+see and which could be a protected branch. Destinations of `HEAD`, `@{…}` or
+`refs/` outside `refs/heads/` and `refs/tags/` are blocked for the same reason.
+Branch names are compared without regard to case.
+
+### Parsing
+
 Git global options (`-C <path>`, `-c <key=value>`, `--git-dir`, …) are skipped
-before the subcommand is read, and `git -c alias.*` is blocked. Compound
-commands (`;`, `&&`, `||`, `|`, `&`, new lines, `$( )`, backticks, brackets) are
-split and each part is checked. Text inside quotes is checked as a command too,
+before the subcommand is read, and `git -c alias.*` is blocked. Line
+continuations are joined first: Bash `\` and PowerShell `` ` `` at the end of a
+line (also with trailing spaces), so `git \` followed by `reset --hard` on the
+next line is checked as `git reset --hard`. Compound commands (`;`, `&&`, `||`,
+`|`, `&`, new lines, `$( )`, backticks, brackets) are then split and each part is
+checked. Text inside quotes is checked as a command too,
 so `bash -c "git reset --hard"` is blocked. So is a commit message given with
 `-m` that mentions a blocked command: write the message to a file and use
 `git commit -F <file>` instead.
@@ -47,17 +70,20 @@ so `bash -c "git reset --hard"` is blocked. So is a commit message given with
 - Script: `scripts/agent/guard-destructive-git.cjs` (reviewed copy in this
   repo). Tests: `scripts/agent/guard-destructive-git.test.cjs`, run with
   `node --test scripts/agent/guard-destructive-git.test.cjs`.
-- Installed copy: `%USERPROFILE%\.claude\hooks\guard-destructive-git.cjs`. It
-  must be byte-identical to the repo copy; compare SHA-256 hashes after any
-  change.
+- Installed copy: `%USERPROFILE%\.claude\hooks\guard-destructive-git.cjs`. Once
+  a change is merged and the founder approves the update, it must be
+  byte-identical to the merged repo copy; compare SHA-256 hashes. Until then
+  the installed copy stays at the last approved version.
 - Registration: a `PreToolUse` hook in `%USERPROFILE%\.claude\settings.json`
   with matcher `Bash|PowerShell|mcp__terminal__run_in_terminal`, command
   `node "C:/Users/<user>/.claude/hooks/guard-destructive-git.cjs"`, a 15-second
   timeout and `"onFailure": "block"`.
 - The hook reads the tool call as JSON on stdin and checks
   `tool_input.command`. To block it exits with code 2 and writes the reason to
-  stderr; Claude Code then skips the command and shows the reason. An unreadable
-  payload, a crash or a timeout also blocks (fail closed).
+  stderr; Claude Code then skips the command and shows the reason. It also
+  blocks (fails closed) when the payload is not valid JSON, when `tool_input` or
+  `tool_input.command` is missing, when the command is not a string or is
+  empty, and when the hook crashes or times out.
 - User scope means it covers every project and worktree on the machine, including
   scheduled tasks, but not cloud sessions.
 

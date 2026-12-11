@@ -137,13 +137,24 @@ Linear is where the handoff and the findings are recorded.
 ## Scheduled Linear check
 
 A desktop scheduled task, "MoveLoop Linear check", runs on weekdays at 08:57 and 13:57
-(local time) while the Claude app is open. It is **read-only**. It reports:
+(local time, plus a fixed start delay of up to about 15 minutes added by the app) while
+the Claude app is open and the computer is awake. It is meant to be **read-only**. It
+reports:
 
 - issues in Todo that look eligible for agent work;
-- `Review:` comments on In Review issues that have no later `[Agent] Review response`.
+- `Review:` comments on In Review issues that have no later `[Agent] Review response`;
+- In Progress issues with no update for 5 working days.
 
-It never writes to Linear, never changes files or Git, and never starts implementation.
-The founder decides what to start.
+Its instructions allow only the Linear read tools (`list_issues`, `get_issue`,
+`list_comments`, and the status and label lists) and forbid writing to Linear, changing
+files or Git, using databases, and starting implementation. The founder decides what
+to start.
+
+**This read-only behaviour is enforced by the task's prompt only. It is not a technical
+guarantee.** The task runs with the same Linear connection as every other session,
+which can write (it acts as the founder), and no tool or credential allowlist removes
+that capability for this task. The safety hook (`safety-hooks.md`) does not cover Linear
+tools. Treat any Linear change made by a scheduled run as a fault and report it.
 
 ## When a skill says "publish to the issue tracker"
 

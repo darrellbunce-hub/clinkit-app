@@ -27,7 +27,16 @@ const SEPARATORS = new Set([';', '|', '&', '\n', '\r', '(', ')', '{', '}', '<', 
 // token value; the text that was inside quotes is also returned so it can be
 // checked on its own. Backticks are dropped (a PowerShell escape, or a Bash
 // command substitution whose text is then checked inline).
-function tokenize(command) {
+// Joins shell line continuations so a command split over lines is checked as
+// one command: Bash "\" + newline and PowerShell "`" + newline. Trailing
+// spaces or tabs before the newline are tolerated too (fail closed: the shells
+// would not treat those as continuations, but joining can only add checks).
+function joinContinuations(command) {
+  return command.replace(/[\\`][ \t]*\r?\n/g, ' ');
+}
+
+function tokenize(rawCommand) {
+  const command = joinContinuations(rawCommand);
   const segments = [];
   const quoted = [];
   let tokens = [];
@@ -80,6 +89,15 @@ function refName(ref) {
   return ref.replace(/^\+/, '').replace(/^refs\/heads\//, '');
 }
 
+const EXPLICIT_PUSH_HINT =
+  'name the remote and an explicit source:destination refspec, e.g. ' +
+  '"git push origin HEAD:refs/heads/<your-branch>"';
+
+// Only pushes whose destination is fully visible in the command are allowed:
+// an explicit remote and one or more "source:destination" refspecs whose
+// destination is a plain branch or tag that is not protected. Anything Git
+// would resolve from config (push.default, upstream, remote.*.push) or from
+// the current branch is blocked, because it could land on a protected branch.
 function checkPush(args) {
   const positional = [];
   for (let i = 0; i < args.length; i++) {
@@ -87,16 +105,32 @@ function checkPush(args) {
     if (a.startsWith('--force')) return 'git push --force (any form) is blocked';
     if (a === '--mirror' || a === '--all' || a === '--branches') return `git push ${a} is blocked`;
     if (a === '--delete' || a === '--prune') return `git push ${a} is blocked`;
+    if (a === '--repo' || a.startsWith('--repo=')) return `git push --repo is blocked; ${EXPLICIT_PUSH_HINT}`;
     if (isShortCluster(a) && /[fd]/.test(a.slice(1))) return `git push ${a} (force or delete) is blocked`;
-    if (['-o', '--push-option', '--repo', '--receive-pack', '--exec'].includes(a)) { i++; continue; }
+    if (['-o', '--push-option', '--receive-pack', '--exec'].includes(a)) { i++; continue; }
+    if (a === '--') continue;
     if (a.startsWith('-')) continue;
     positional.push(a);
   }
+  if (positional.length === 0) return `git push without a remote and refspec is blocked; ${EXPLICIT_PUSH_HINT}`;
+  if (positional.length === 1) return `git push without a refspec is blocked; ${EXPLICIT_PUSH_HINT}`;
   for (const spec of positional.slice(1)) {
     if (spec.startsWith('+')) return `git push with a forced refspec (${spec}) is blocked`;
     if (spec.startsWith(':')) return `git push deleting a remote branch (${spec}) is blocked`;
-    const dst = refName(spec.includes(':') ? spec.slice(spec.lastIndexOf(':') + 1) : spec);
-    if (PROTECTED_BRANCHES.has(dst)) return `git push to ${dst} is blocked; open a PR instead`;
+    if (spec.includes('*')) return `git push with a wildcard refspec (${spec}) is blocked`;
+    const colon = spec.indexOf(':');
+    if (colon <= 0 || colon !== spec.lastIndexOf(':') || colon === spec.length - 1) {
+      return `git push refspec "${spec}" does not name an explicit destination; ${EXPLICIT_PUSH_HINT}`;
+    }
+    const rawDst = spec.slice(colon + 1);
+    if (rawDst.startsWith('refs/') && !/^refs\/(heads|tags)\/./.test(rawDst)) {
+      return `git push to ${rawDst} is blocked; only refs/heads/ and refs/tags/ destinations are allowed`;
+    }
+    const dst = refName(rawDst).replace(/^refs\/tags\//, '');
+    if (dst.toUpperCase() === 'HEAD' || dst.startsWith('@')) {
+      return `git push refspec "${spec}" does not name an explicit destination; ${EXPLICIT_PUSH_HINT}`;
+    }
+    if (PROTECTED_BRANCHES.has(dst.toLowerCase())) return `git push to ${dst} is blocked; open a PR instead`;
   }
   return null;
 }
@@ -192,11 +226,24 @@ function analyze(command, depth = 0) {
   return null;
 }
 
+// The hook is registered only for shell and terminal tools, which always send
+// tool_input.command as a non-empty string. Anything else is unexpected and
+// blocked (fail closed) rather than treated as an empty, harmless command.
 function extractCommand(payload) {
-  const input = payload && payload.tool_input;
-  if (!input || typeof input !== 'object') return '';
-  const value = input.command ?? input.cmd ?? '';
-  return typeof value === 'string' ? value : JSON.stringify(value);
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('payload is not a JSON object');
+  }
+  const input = payload.tool_input;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) {
+    throw new Error('tool_input is missing');
+  }
+  if (!Object.prototype.hasOwnProperty.call(input, 'command')) {
+    throw new Error('tool_input.command is missing');
+  }
+  const value = input.command;
+  if (typeof value !== 'string') throw new Error('tool_input.command is not a string');
+  if (value.trim() === '') throw new Error('tool_input.command is empty');
+  return value;
 }
 
 function main() {
@@ -221,6 +268,6 @@ function main() {
   });
 }
 
-module.exports = { analyze, tokenize };
+module.exports = { analyze, tokenize, extractCommand, joinContinuations };
 
 if (require.main === module) main();
