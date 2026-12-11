@@ -90,18 +90,25 @@ function refName(ref) {
 }
 
 const EXPLICIT_PUSH_HINT =
-  'name the remote and an explicit source:destination refspec, e.g. ' +
-  '"git push origin HEAD:refs/heads/<your-branch>"';
+  'use --no-follow-tags, name the remote and an explicit source:destination refspec, e.g. ' +
+  '"git push --no-follow-tags origin HEAD:refs/heads/<your-branch>"';
 
-// Only pushes whose destination is fully visible in the command are allowed:
+// Only pushes whose destinations are all visible in the command are allowed:
 // an explicit remote and one or more "source:destination" refspecs whose
 // destination is a plain branch or tag that is not protected. Anything Git
 // would resolve from config (push.default, upstream, remote.*.push) or from
 // the current branch is blocked, because it could land on a protected branch.
+// Extra tag updates are excluded too: --tags and --follow-tags are blocked,
+// and --no-follow-tags is required because push.followTags=true in config
+// would otherwise add tags the command does not name.
 function checkPush(args) {
   const positional = [];
+  let noFollowTags = false;
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
+    if (a === '--tags') return `git push --tags is blocked; ${EXPLICIT_PUSH_HINT}`;
+    if (a === '--follow-tags') return `git push --follow-tags is blocked; ${EXPLICIT_PUSH_HINT}`;
+    if (a === '--no-follow-tags') { noFollowTags = true; continue; }
     if (a.startsWith('--force')) return 'git push --force (any form) is blocked';
     if (a === '--mirror' || a === '--all' || a === '--branches') return `git push ${a} is blocked`;
     if (a === '--delete' || a === '--prune') return `git push ${a} is blocked`;
@@ -131,6 +138,9 @@ function checkPush(args) {
       return `git push refspec "${spec}" does not name an explicit destination; ${EXPLICIT_PUSH_HINT}`;
     }
     if (PROTECTED_BRANCHES.has(dst.toLowerCase())) return `git push to ${dst} is blocked; open a PR instead`;
+  }
+  if (!noFollowTags) {
+    return `git push without --no-follow-tags is blocked (push.followTags could add tags); ${EXPLICIT_PUSH_HINT}`;
   }
   return null;
 }

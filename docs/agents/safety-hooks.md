@@ -9,7 +9,7 @@ full, including to anything the hook cannot see.
 
 | Command | Blocked forms |
 |---|---|
-| `git push` | `--force`, `--force-with-lease`, `--force-if-includes`, `-f`, `--mirror`, `--all`, `--delete`, `-d`, `--prune`, `--repo`; a `+refspec`; a `:branch` deletion; a wildcard refspec; any push whose destination is `main` or `staging-test`; **any push whose destination is not written out** (see below) |
+| `git push` | `--force`, `--force-with-lease`, `--force-if-includes`, `-f`, `--mirror`, `--all`, `--delete`, `-d`, `--prune`, `--repo`, `--tags`, `--follow-tags`; a `+refspec`; a `:branch` deletion; a wildcard refspec; any push whose destination is `main` or `staging-test`; **any push whose destination is not written out, or without `--no-follow-tags`** (see below) |
 | `git reset` | every form |
 | `git clean` | every form, including `-n` |
 | `git restore` | every form |
@@ -22,14 +22,24 @@ full, including to anything the hook cannot see.
 
 ### Pushes must name their destination
 
-A push is allowed only when the remote and every destination are written in the
-command, as `source:destination` refspecs whose destination is a branch or tag
-other than `main` or `staging-test`:
+A push is allowed only when all of these hold:
+
+- the remote and every destination are written in the command, as
+  `source:destination` refspecs whose destination is a branch or tag other than
+  `main` or `staging-test`;
+- `--no-follow-tags` is given;
+- `--tags` and `--follow-tags` are not given (anywhere, even before
+  `--no-follow-tags`).
 
 ```
-git push origin HEAD:refs/heads/<your-branch>
-git push -u origin HEAD:refs/heads/<your-branch>
+git push --no-follow-tags origin HEAD:refs/heads/<your-branch>
+git push --no-follow-tags -u origin HEAD:refs/heads/<your-branch>
 ```
+
+`--tags` pushes every tag and `--follow-tags` adds annotated tags, on top of the
+named refspecs. `push.followTags=true` in Git config turns on `--follow-tags`
+for every push without it appearing in the command; `--no-follow-tags` on the
+command line overrides that setting, so it is required.
 
 `git push`, `git push origin`, `git push origin HEAD` and
 `git push origin <branch>` are blocked, because Git then picks the destination

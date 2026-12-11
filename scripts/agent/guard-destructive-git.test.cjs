@@ -48,6 +48,25 @@ const BLOCKED = [
   'git push origin HEAD:refs/remotes/origin/feat/x',
   'git push --repo=origin HEAD:refs/heads/feat/x',
   'git push --repo origin HEAD:refs/heads/feat/x',
+  // implicit forms stay blocked with --no-follow-tags
+  'git push --no-follow-tags',
+  'git push --no-follow-tags origin',
+  'git push --no-follow-tags origin HEAD',
+  'git push --no-follow-tags origin feat/x',
+  'git push --no-follow-tags origin HEAD:main',
+  'git push --no-follow-tags origin HEAD:refs/heads/staging-test',
+  'git push --no-follow-tags --force origin HEAD:refs/heads/feat/x',
+  // tag pushes (re-review): --tags / --follow-tags, and push.followTags config
+  'git push origin HEAD:refs/heads/feat/x',
+  'git push -u origin HEAD:refs/heads/feat/x',
+  'git push origin HEAD:refs/heads/feat/x --tags',
+  'git push origin HEAD:refs/heads/feat/x --follow-tags',
+  'git push --no-follow-tags origin HEAD:refs/heads/feat/x --tags',
+  'git push --no-follow-tags origin HEAD:refs/heads/feat/x --follow-tags',
+  'git push --follow-tags --no-follow-tags origin HEAD:refs/heads/feat/x',
+  'git push --tags --no-follow-tags origin HEAD:refs/heads/feat/x',
+  'git -c push.followTags=true push origin HEAD:refs/heads/feat/x',
+  'git push origin v1.0.0:refs/tags/v1.0.0',
   // line continuations (review item 2)
   'git \\\n  reset --hard',
   'git \\\r\n  reset --hard',
@@ -140,16 +159,16 @@ const ALLOWED = [
   'git add docs/agents/README.md AGENTS.md',
   'git commit -F C:/tmp/msg.txt',
   'git commit -m "docs: update agent workflow"',
-  'git push -u origin HEAD:refs/heads/docs/founder-20261210-agent-workflow',
-  'git push origin HEAD:refs/heads/feat/x',
-  'git push origin HEAD:feat/x',
-  'git push origin feat/x:feat/x',
-  'git push origin refs/heads/feat/x:refs/heads/feat/x',
-  'git push origin HEAD:refs/heads/feat/main-cleanup',
-  'git push origin HEAD:refs/heads/feat/x HEAD:refs/heads/feat/y',
-  'git push origin v1.0.0:refs/tags/v1.0.0',
-  'git push origin `\n  HEAD:refs/heads/feat/x',
-  'git push origin \\\n  HEAD:refs/heads/feat/x',
+  'git push --no-follow-tags -u origin HEAD:refs/heads/docs/founder-20261210-agent-workflow',
+  'git push --no-follow-tags origin HEAD:refs/heads/feat/x',
+  'git push --no-follow-tags origin HEAD:feat/x',
+  'git push --no-follow-tags origin feat/x:feat/x',
+  'git push --no-follow-tags origin refs/heads/feat/x:refs/heads/feat/x',
+  'git push --no-follow-tags origin HEAD:refs/heads/feat/main-cleanup',
+  'git push --no-follow-tags origin HEAD:refs/heads/feat/x HEAD:refs/heads/feat/y',
+  'git push --no-follow-tags origin v1.0.0:refs/tags/v1.0.0',
+  'git push origin `\n  HEAD:refs/heads/feat/x --no-follow-tags',
+  'git push origin \\\n  HEAD:refs/heads/feat/x --no-follow-tags',
   'git log \\\n  --oneline -5',
   'git log `\n  --oneline -5',
   'git stash list',
@@ -261,8 +280,20 @@ test('hook process blocks an implicit push destination', () => {
   assert.match(r.stderr, /explicit source:destination refspec/);
 });
 
-test('hook process allows an explicit safe push refspec', () => {
+test('hook process blocks an explicit push without --no-follow-tags', () => {
   const r = runHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push origin HEAD:refs/heads/feat/x' } }));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /--no-follow-tags/);
+});
+
+test('hook process blocks an explicit push with --tags', () => {
+  const r = runHook(JSON.stringify({ tool_name: 'PowerShell', tool_input: { command: 'git push --no-follow-tags origin HEAD:refs/heads/feat/x --tags' } }));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /git push --tags is blocked/);
+});
+
+test('hook process allows an explicit safe push refspec', () => {
+  const r = runHook(JSON.stringify({ tool_name: 'Bash', tool_input: { command: 'git push --no-follow-tags origin HEAD:refs/heads/feat/x' } }));
   assert.equal(r.status, 0);
 });
 
