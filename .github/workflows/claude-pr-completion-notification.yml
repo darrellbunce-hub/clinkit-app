@@ -1,0 +1,44 @@
+name: Notify on Claude PR ready
+
+on:
+  pull_request:
+    types: [opened, ready_for_review]
+    branches:
+      - staging-test
+
+permissions:
+  issues: write
+  pull-requests: read
+
+jobs:
+  notify:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify MoveLoop agent queue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const pr = context.payload.pull_request;
+            const issueNumber = 7;
+            const text = [
+              "## Claude PR ready for independent review",
+              "",
+              `**PR:** [#${pr.number} — ${pr.title}](${pr.html_url})`,
+              `**Target:** ${pr.base.ref}`,
+              `**Branch:** ${pr.head.ref}`,
+              `**Author:** @${pr.user.login}`,
+              "",
+              "The PR is open and ready for review. ChatGPT should now inspect the diff, tests, acceptance criteria and risk boundaries before any merge or next-ticket handoff.",
+              "",
+              "To continue, open the MoveLoop ChatGPT conversation and ask: **Review the latest MoveLoop PR.**",
+              "",
+              "_This notification does not approve or merge the PR._"
+            ].join("\n");
+
+            await github.rest.issues.createComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              issue_number: issueNumber,
+              body: text
+            });
