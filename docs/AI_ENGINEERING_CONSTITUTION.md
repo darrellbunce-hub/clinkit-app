@@ -1,6 +1,6 @@
 # MoveLoop AI Engineering Constitution
 
-**Version:** 1.0 (draft for founder adoption)
+**Version:** 1.1 (draft for founder adoption; 1.1 resolves Appendix A item 5)
 **Applies to:** Claude Code and any other AI agent working on MoveLoop.
 **Operational summary:** root `AGENTS.md` (loaded automatically via `CLAUDE.md`).
 **Status of facts:** Items marked **⚑ PENDING** depend on decisions or
@@ -121,13 +121,30 @@ commit the regenerated block once so the tree stays clean.
 
 ## Part 3 — Task management
 
-### 3.1 Linear — ⚑ PENDING
-Linear is intended to become the source of truth for tasks. Integration,
-team prefix, agent access and permissions are **not assumed to be
-configured**. Until they are, a task is valid if it is either a Linear
-issue the founder has pointed to, or an explicit founder instruction that
-defines scope; the agent records the reference (or "no Linear ID —
-founder instruction of <date>") in its report.
+### 3.1 Linear
+Linear is the source of truth for tasks (Appendix A, item 5, resolved
+10 Dec 2026). The agreed setup:
+
+- Workspace MoveLoop, team `MOV`; issue IDs are `MOV-<n>`. Branch names
+  follow §2.3.
+- Agents reach Linear through the founder's connected Linear account, so
+  anything an agent writes appears as the founder. Agent comments are
+  therefore prefixed `[Agent]`.
+- Every Linear write needs founder approval, with one narrow exception:
+  on approved issues labelled `autonomy-l1` or `autonomy-l2` (and not
+  `autonomy-l3`), the agent may post `[Agent]` progress, blocker, review
+  and completion comments, link the PR, and move the issue Todo → In
+  Progress → In Review. Everything else — Done, Canceled and any other
+  transition, scope, description, acceptance criteria, labels, priority,
+  new issues — and every write on an L3 issue still needs founder
+  approval. `docs/agents/issue-tracker.md` is the detailed and
+  authoritative statement of this permission and of the `Review:`
+  review handoff.
+- A task is valid if it is a Linear issue the founder has approved (§3.2;
+  in practice moved to Todo or explicitly directed,
+  `docs/DISCOVERY_WORKFLOWS.md` §5), or an explicit founder instruction
+  that defines scope; for the latter the agent records "no Linear ID —
+  founder instruction of <date>" in its report.
 
 ### 3.2 Definition of an approved task
 A task is approved only when it has been **explicitly directed or approved
@@ -594,8 +611,11 @@ founder resolves it and this document is re-versioned.
    `staging-test`, no merge, no self-approval (§7.1, §10.5).
 4. **Cleaning up agent-created worktrees** — standing permission for an
    agent to remove clean worktrees it created itself (§2.4).
-5. **Linear** — team prefix, branch-name format, agent access, and what
-   counts as an approved task meanwhile (§3.1).
+5. ~~**Linear**~~ — **Resolved (10 Dec 2026):** team `MOV`; branch names
+   per §2.3; agents use the founder's connected Linear account; Linear
+   writes need founder approval except the narrow L1/L2 progress
+   permission in `docs/agents/issue-tracker.md`; L3 keeps per-action
+   approval (§3.1). This does not resolve item 8 (approvers).
 6. **Type-check and build baselines** — who records them, on which commit,
    where (§9.3). Lint baseline: **Resolved** — `docs/LINT_BASELINE.md`
    (MOV-5).

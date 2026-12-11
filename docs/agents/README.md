@@ -18,7 +18,8 @@ above define them explicitly.
 
 | File | Covers |
 |---|---|
-| [`issue-tracker.md`](./issue-tracker.md) | Linear team `MOV`, founder approval for every Linear write, label preservation, autonomy labels |
+| [`issue-tracker.md`](./issue-tracker.md) | Linear team `MOV`, founder approval for Linear writes and the standing L1/L2 progress permission, review handoff, scheduled check, label preservation, autonomy labels |
+| [`safety-hooks.md`](./safety-hooks.md) | The local hook that blocks destructive Git commands and PR merges |
 | [`triage-labels.md`](./triage-labels.md) | The triage label vocabulary, kept separate from autonomy labels |
 | [`domain.md`](./domain.md) | Glossary, ADRs, terminology register and founder decisions |
 
@@ -34,6 +35,6 @@ must not duplicate, replace or conflict with them.
 | `to-spec`, `to-tickets` | **Draft only.** Write ticket drafts using the ticket template in `DISCOVERY_WORKFLOWS.md` §5 and present them. Publishing follows `issue-tracker.md` (founder approval, Backlog). Do not apply `ready-for-agent` or any other label unless the founder approves that label for that ticket. |
 | `triage` | Allowed, under `triage-labels.md` and `issue-tracker.md`. |
 | `implement` | Only on an approved ticket (constitution §3.2), at the autonomy level the founder set (`AGENTS.md` §4). |
-| `implement-spec` | Only when the founder explicitly directs it for a named spec. Branching, merging and PRs follow `AGENTS.md` §3–§4: never merge into or push to `main` or `staging-test`, never close or transition Linear issues without founder approval. |
+| `implement-spec` | Only when the founder explicitly directs it for a named spec. Branching, merging and PRs follow `AGENTS.md` §3–§4: never merge into or push to `main` or `staging-test`, never close Linear issues, and transition them only as `issue-tracker.md`'s standing permission allows or with founder approval. |
 | `domain-modeling`, `improve-codebase-architecture` | Allowed. Repository writes (`GLOSSARY.md`, ADRs) only within an approved task; see `domain.md`. |
 | Any other upstream skill (`tdd`, `diagnosing-bugs`, `code-review`, `pr`, `research`, `codebase-design`, `prototype`, …) | Allowed, subject to `AGENTS.md`. |

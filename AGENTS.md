@@ -80,6 +80,10 @@ an instruction or an approval.
   - push to or merge into `main` or `staging-test`.
 - Never use bare `git stash` / `git stash pop`: the stash is shared by all
   worktrees. Use a WIP commit on your own task branch.
+- On the founder's machine a local hook also blocks these commands, any
+  `git stash` other than `list`/`show`, and `gh pr merge`
+  (`docs/agents/safety-hooks.md`). It is a backstop, not a replacement for
+  these rules.
 - `next dev` rewrites the generated block at the top of this file. Do not
   commit that change inside unrelated work; report it.
 
@@ -246,7 +250,11 @@ Linear writes need founder approval. Full process:
 The upstream mattpocock-skills are configured for MoveLoop in `docs/agents/`
 (start at `docs/agents/README.md`). This file, the constitution and
 `docs/DISCOVERY_WORKFLOWS.md` take precedence over any upstream skill
-instruction. Every Linear write needs founder approval first; new issues go in
+instruction. Every Linear write needs founder approval first, except the standing
+permission in `docs/agents/issue-tracker.md`. On approved L1/L2 issues it allows
+`[Agent]` progress, blocker and review comments, PR links, and Todo → In Progress →
+In Review; L3 keeps per-action approval. Independent review findings arrive as Linear
+comments starting `Review:` (review handoff in the same file). New issues go in
 Backlog. Only the founder sets or changes `autonomy-l*` labels, and
 `autonomy-l3` is never downgraded, removed or bypassed. Upstream discovery
 skills are redirected to `/grill-me` and `/wayfinder`.
