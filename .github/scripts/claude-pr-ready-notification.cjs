@@ -7,11 +7,17 @@
 // need independent review. It never approves, merges or changes anything else.
 //
 // Trust model (docs/agents/claude-chatgpt-workflow.md §6.1):
-// - The `workflow_run` payload describes a run of a PR-controlled workflow. Its
-//   fields are only used as lookup keys after strict format checks.
-// - The PR itself is re-read from the GitHub API and must be open, non-draft,
-//   from this repository, based on `staging-test`, and at exactly the head SHA
-//   of the triggering run. Anything else fails closed (no comment).
+// - The `workflow_run` payload describes a run of the trigger workflow. Only a
+//   run whose event is `pull_request_target` is accepted: GitHub loads that
+//   definition from the default branch, so a PR cannot edit it. A PR-edited copy
+//   of the trigger runs as `pull_request` and is rejected, whatever its name,
+//   path or run name.
+// - The only datum taken from the run is the PR number in its run name
+//   ("Claude PR ready #<n>"), after a strict format check. head_sha/head_branch
+//   are NOT used: their meaning for `pull_request_target` runs is not relied on.
+// - The PR itself is re-read from the GitHub API by number and must be open,
+//   non-draft, from this repository and based on `staging-test`. Anything else
+//   fails closed (no comment). The marker uses the API's current head SHA.
 // - No artifacts or outputs from the triggering run are read.
 // - PR fields (title, branch, body) are untrusted. They are only interpolated
 //   into Markdown text, never into a shell or an expression, and they are
@@ -25,9 +31,10 @@ const LINEAR_ID_PATTERN = /\bMOV-(\d{1,6})\b/i;
 const MARKER_PREFIX = "<!-- moveloop-pr-ready";
 const ALLOWED_BASE = "staging-test";
 const TRIGGER_WORKFLOW_PATH = ".github/workflows/claude-pr-ready-trigger.yml";
+const TRIGGER_EVENT = "pull_request_target";
 const SHA_PATTERN = /^[0-9a-f]{40}$/;
-// Conservative: fail closed on unusual branch names instead of passing them to the API.
-const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,200}$/;
+// Exact run name set by the trigger's `run-name`. Anchored; PR number only.
+const RUN_NAME_PATTERN = /^Claude PR ready #([1-9][0-9]{0,6})$/;
 
 /** Returns "MOV-123" from the title, then the branch, then the body, or null. */
 function extractLinearId(pr) {
@@ -90,50 +97,50 @@ function buildNotification(pr) {
 
 /**
  * Checks the `workflow_run` payload before it is used for any lookup.
- * Returns { ok: boolean, reason: string }.
+ * Returns { ok: boolean, reason: string, prNumber?: number }.
  */
 function validateWorkflowRun(workflowRun, repoFullName) {
   if (!workflowRun) return { ok: false, reason: "no workflow_run payload" };
-  if (workflowRun.event !== "pull_request") return { ok: false, reason: "triggering run was not a pull_request event" };
+  if (workflowRun.event !== TRIGGER_EVENT) {
+    return { ok: false, reason: `triggering run was not a ${TRIGGER_EVENT} event` };
+  }
   if (workflowRun.conclusion !== "success") return { ok: false, reason: "triggering run did not succeed" };
   if (workflowRun.path !== TRIGGER_WORKFLOW_PATH) return { ok: false, reason: "unexpected triggering workflow path" };
-  if (!workflowRun.head_repository || workflowRun.head_repository.full_name !== repoFullName) {
-    return { ok: false, reason: "triggering run head is not in this repository" };
+  if (!workflowRun.repository || workflowRun.repository.full_name !== repoFullName) {
+    return { ok: false, reason: "triggering run is not in this repository" };
   }
-  if (typeof workflowRun.head_sha !== "string" || !SHA_PATTERN.test(workflowRun.head_sha)) {
-    return { ok: false, reason: "invalid head SHA" };
-  }
-  if (typeof workflowRun.head_branch !== "string" || !BRANCH_PATTERN.test(workflowRun.head_branch)) {
-    return { ok: false, reason: "unsupported head branch name" };
-  }
-  return { ok: true, reason: "valid" };
+  const match = typeof workflowRun.display_title === "string" ? workflowRun.display_title.match(RUN_NAME_PATTERN) : null;
+  if (!match) return { ok: false, reason: "unexpected run name" };
+  return { ok: true, reason: "valid", prNumber: Number(match[1]) };
 }
 
 /** Decides whether to notify for a PR re-read from the API. Returns { notify, reason }. */
-function shouldNotify(pr, repoFullName, expectedHeadSha) {
+function shouldNotify(pr, repoFullName, expectedNumber) {
   if (!pr || !pr.head || !pr.base) return { notify: false, reason: "no pull request" };
+  if (pr.number !== expectedNumber) return { notify: false, reason: "API returned a different PR" };
   if (pr.state !== "open") return { notify: false, reason: "PR is not open" };
-  if (pr.draft) return { notify: false, reason: "draft PR" };
+  if (pr.draft !== false) return { notify: false, reason: "draft PR" };
   if (pr.base.ref !== ALLOWED_BASE) return { notify: false, reason: `base is not ${ALLOWED_BASE}` };
+  if (!pr.base.repo || pr.base.repo.full_name !== repoFullName) {
+    return { notify: false, reason: "PR base is not in this repository" };
+  }
   if (!pr.head.repo || pr.head.repo.full_name !== repoFullName) {
     return { notify: false, reason: "PR head is not in this repository" };
   }
-  if (pr.head.sha !== expectedHeadSha) return { notify: false, reason: "PR head moved since the triggering run" };
+  if (typeof pr.head.sha !== "string" || !SHA_PATTERN.test(pr.head.sha)) {
+    return { notify: false, reason: "invalid PR head SHA" };
+  }
   return { notify: true, reason: "ready" };
 }
 
-/** Finds the single open PR for the triggering run via the API, or null. */
-async function findPullRequest({ github, owner, repo, workflowRun }) {
-  const candidates = await github.paginate(github.rest.pulls.list, {
-    owner,
-    repo,
-    state: "open",
-    base: ALLOWED_BASE,
-    head: `${owner}:${workflowRun.head_branch}`,
-    per_page: 100,
-  });
-  const matches = candidates.filter((pr) => pr && pr.head && pr.head.sha === workflowRun.head_sha);
-  return matches.length === 1 ? matches[0] : null;
+/** Re-reads the PR by number from the API, or returns null if it cannot be read. */
+async function getPullRequest({ github, owner, repo, prNumber }) {
+  try {
+    const { data } = await github.rest.pulls.get({ owner, repo, pull_number: prNumber });
+    return data || null;
+  } catch {
+    return null;
+  }
 }
 
 async function run({ github, context, core }) {
@@ -147,13 +154,13 @@ async function run({ github, context, core }) {
     return;
   }
 
-  const pr = await findPullRequest({ github, owner, repo, workflowRun });
+  const pr = await getPullRequest({ github, owner, repo, prNumber: runCheck.prNumber });
   if (!pr) {
-    core.info("Skipping notification: no single open PR matches the triggering run.");
+    core.info(`Skipping notification: PR #${runCheck.prNumber} could not be read from the API.`);
     return;
   }
 
-  const decision = shouldNotify(pr, repoFullName, workflowRun.head_sha);
+  const decision = shouldNotify(pr, repoFullName, runCheck.prNumber);
   if (!decision.notify) {
     core.info(`Skipping notification: ${decision.reason}.`);
     return;
@@ -184,12 +191,14 @@ module.exports = {
   QUEUE_ISSUE_NUMBER,
   ALLOWED_BASE,
   TRIGGER_WORKFLOW_PATH,
+  TRIGGER_EVENT,
+  RUN_NAME_PATTERN,
   extractLinearId,
   sanitiseInline,
   markerFor,
   buildNotification,
   validateWorkflowRun,
   shouldNotify,
-  findPullRequest,
+  getPullRequest,
   run,
 };

@@ -12,43 +12,52 @@ function makePr(overrides = {}) {
     body: "Linear: MOV-36",
     html_url: `https://github.com/${REPO}/pull/42`,
     draft: false,
-    base: { ref: "staging-test" },
+    base: { ref: "staging-test", repo: { full_name: REPO } },
     state: "open",
     head: { ref: "claude/festive-wright-6bn2ox", sha: "a".repeat(40), repo: { full_name: REPO } },
     ...overrides,
   };
 }
 
+// A run of the trusted trigger as GitHub reports it to `workflow_run`.
+// head_sha/head_branch are deliberately set to default-branch values: the
+// script must not depend on them (their meaning for pull_request_target runs
+// is not relied on).
 function makeRun(overrides = {}) {
   return {
-    event: "pull_request",
+    event: "pull_request_target",
     conclusion: "success",
     path: ".github/workflows/claude-pr-ready-trigger.yml",
-    head_sha: "a".repeat(40),
-    head_branch: "claude/festive-wright-6bn2ox",
+    name: "Claude PR ready (trigger)",
+    display_title: "Claude PR ready #42",
+    repository: { full_name: REPO },
     head_repository: { full_name: REPO },
+    head_branch: "main",
+    head_sha: "f".repeat(40),
     ...overrides,
   };
 }
 
-// openPrs: what the API returns for pulls.list; existingBodies: comments on #7.
-function makeHarness({ run = makeRun(), openPrs = [makePr()], existingBodies = [] } = {}) {
+// prs: what pulls.get returns by number; existingBodies: comments on #7.
+function makeHarness({ run = makeRun(), prs = { 42: makePr() }, existingBodies = [], getThrows = false } = {}) {
   const created = [];
   const logs = [];
-  const listCalls = [];
+  const getCalls = [];
   const github = {
     rest: {
-      pulls: { list: "pulls.list" },
+      pulls: {
+        get: async (args) => {
+          getCalls.push(args);
+          if (getThrows) throw Object.assign(new Error("Not Found"), { status: 404 });
+          return { data: prs[args.pull_number] };
+        },
+      },
       issues: {
         listComments: "listComments",
         createComment: async (args) => created.push(args),
       },
     },
     paginate: async (method, args) => {
-      if (method === "pulls.list") {
-        listCalls.push(args);
-        return openPrs;
-      }
       assert.equal(method, "listComments");
       assert.equal(args.issue_number, n.QUEUE_ISSUE_NUMBER);
       return existingBodies.map((body) => ({ body }));
@@ -56,7 +65,7 @@ function makeHarness({ run = makeRun(), openPrs = [makePr()], existingBodies = [
   };
   const context = { payload: { workflow_run: run }, repo: { owner: "darrellbunce-hub", repo: "clinkit-app" } };
   const core = { info: (m) => logs.push(m) };
-  return { github, context, core, created, logs, listCalls };
+  return { github, context, core, created, logs, getCalls };
 }
 
 test("extracts the Linear ID from title, then branch, then body", () => {
@@ -101,69 +110,114 @@ test("untrusted title cannot start a dispatch command, ping users or inject link
   assert.ok(n.sanitiseInline("x".repeat(500)).length <= 120);
 });
 
-test("validateWorkflowRun fails closed on untrusted or unexpected run payloads", () => {
-  assert.equal(n.validateWorkflowRun(makeRun(), REPO).ok, true);
+test("validateWorkflowRun accepts only a successful pull_request_target run of the trigger", () => {
+  assert.deepEqual(n.validateWorkflowRun(makeRun(), REPO), { ok: true, reason: "valid", prNumber: 42 });
   const bad = [
     undefined,
     makeRun({ event: "push" }),
-    makeRun({ event: "pull_request_target" }),
+    makeRun({ event: "workflow_dispatch" }),
+    makeRun({ event: "issue_comment" }),
     makeRun({ conclusion: "failure" }),
+    makeRun({ conclusion: "startup_failure" }), // pull_request_target blocked by policy
+    makeRun({ conclusion: "skipped" }),
+    makeRun({ conclusion: null }),
     makeRun({ path: ".github/workflows/evil.yml" }),
-    makeRun({ head_repository: { full_name: "someone/fork" } }),
-    makeRun({ head_repository: null }),
-    makeRun({ head_sha: "abc" }),
-    makeRun({ head_sha: "A".repeat(40) }),
-    makeRun({ head_branch: "x$(id)" }),
-    makeRun({ head_branch: "a b" }),
-    makeRun({ head_branch: "" }),
+    makeRun({ path: ".github/workflows/claude-pr-ready-trigger.yml@refs/heads/x" }),
+    makeRun({ repository: { full_name: "someone/fork" } }),
+    makeRun({ repository: null }),
+    makeRun({ display_title: "Claude PR ready #" }),
+    makeRun({ display_title: "Claude PR ready #0" }),
+    makeRun({ display_title: "Claude PR ready #42 " }),
+    makeRun({ display_title: "Claude PR ready #42\n#43" }),
+    makeRun({ display_title: "Claude PR ready #-1" }),
+    makeRun({ display_title: "Claude PR ready #12345678" }),
+    makeRun({ display_title: "docs(MOV-36): handover workflow" }),
+    makeRun({ display_title: undefined }),
   ];
   for (const r of bad) assert.equal(n.validateWorkflowRun(r, REPO).ok, false, JSON.stringify(r));
 });
 
-test("shouldNotify re-checks the API PR: open, non-draft, staging-test, same repo, same SHA", () => {
-  const sha = "a".repeat(40);
-  assert.equal(n.shouldNotify(makePr(), REPO, sha).notify, true);
-  assert.equal(n.shouldNotify(makePr({ draft: true }), REPO, sha).notify, false);
-  assert.equal(n.shouldNotify(makePr({ state: "closed" }), REPO, sha).notify, false);
-  assert.equal(n.shouldNotify(makePr({ base: { ref: "main" } }), REPO, sha).notify, false);
-  const fork = makePr({ head: { ref: "f", sha, repo: { full_name: "someone/fork" } } });
-  assert.equal(n.shouldNotify(fork, REPO, sha).notify, false);
-  assert.equal(n.shouldNotify(makePr({ head: { ref: "f", sha, repo: null } }), REPO, sha).notify, false);
-  assert.equal(n.shouldNotify(makePr(), REPO, "b".repeat(40)).notify, false);
-  assert.equal(n.shouldNotify(undefined, REPO, sha).notify, false);
+// Trust boundary: a same-repository PR can edit or add any `pull_request`
+// workflow, including a copy of the trigger with write permissions, the same
+// name, the same path and the same run name. GitHub reports such runs with
+// event `pull_request`. The notifier must reject them on the event alone, so
+// its safety does not depend on what the trigger file in the PR says.
+test("runs of a PR-modified trigger are rejected even when they mimic the trusted run exactly", async () => {
+  const forged = [
+    makeRun({ event: "pull_request" }),
+    makeRun({ event: "pull_request", head_branch: "claude/evil", head_sha: "a".repeat(40) }),
+    makeRun({ event: "pull_request_review" }),
+    makeRun({ event: "pull_request_review_comment" }),
+    makeRun({ event: "workflow_run" }),
+  ];
+  for (const run of forged) {
+    const h = makeHarness({ run });
+    await n.run(h);
+    assert.equal(h.getCalls.length, 0, `no API lookup for ${run.event}`);
+    assert.equal(h.created.length, 0, `no comment for ${run.event}`);
+  }
 });
 
-test("run looks the PR up by API with fixed base and owner-scoped head", async () => {
+test("the run's head_sha/head_branch are never used to pick the PR or the marker", async () => {
+  const h = makeHarness({ run: makeRun({ head_branch: "claude/other", head_sha: "b".repeat(40) }) });
+  await n.run(h);
+  assert.deepEqual(h.getCalls, [{ owner: "darrellbunce-hub", repo: "clinkit-app", pull_number: 42 }]);
+  assert.equal(h.created.length, 1);
+  assert.ok(h.created[0].body.includes(`pr=42 sha=${"a".repeat(40)}`));
+  assert.ok(!h.created[0].body.includes("b".repeat(40)));
+});
+
+test("shouldNotify re-checks the API PR: number, open, non-draft, staging-test, same repo, valid SHA", () => {
+  assert.equal(n.shouldNotify(makePr(), REPO, 42).notify, true);
+  assert.equal(n.shouldNotify(makePr(), REPO, 43).notify, false);
+  assert.equal(n.shouldNotify(makePr({ draft: true }), REPO, 42).notify, false);
+  assert.equal(n.shouldNotify(makePr({ draft: undefined }), REPO, 42).notify, false);
+  assert.equal(n.shouldNotify(makePr({ state: "closed" }), REPO, 42).notify, false);
+  assert.equal(n.shouldNotify(makePr({ base: { ref: "main", repo: { full_name: REPO } } }), REPO, 42).notify, false);
+  assert.equal(n.shouldNotify(makePr({ base: { ref: "staging-test", repo: { full_name: "x/y" } } }), REPO, 42).notify, false);
+  const sha = "a".repeat(40);
+  const fork = makePr({ head: { ref: "f", sha, repo: { full_name: "someone/fork" } } });
+  assert.equal(n.shouldNotify(fork, REPO, 42).notify, false);
+  assert.equal(n.shouldNotify(makePr({ head: { ref: "f", sha, repo: null } }), REPO, 42).notify, false);
+  assert.equal(n.shouldNotify(makePr({ head: { ref: "f", sha: "abc", repo: { full_name: REPO } } }), REPO, 42).notify, false);
+  assert.equal(n.shouldNotify(undefined, REPO, 42).notify, false);
+});
+
+test("run looks the PR up by number from the run name and posts once on #7", async () => {
   const h = makeHarness();
   await n.run(h);
-  assert.equal(h.listCalls.length, 1);
-  assert.deepEqual(
-    { state: h.listCalls[0].state, base: h.listCalls[0].base, head: h.listCalls[0].head },
-    { state: "open", base: "staging-test", head: "darrellbunce-hub:claude/festive-wright-6bn2ox" },
-  );
+  assert.deepEqual(h.getCalls, [{ owner: "darrellbunce-hub", repo: "clinkit-app", pull_number: 42 }]);
   assert.equal(h.created.length, 1);
   assert.equal(h.created[0].issue_number, 7);
 });
 
 test("run posts nothing when the run payload is invalid (no API lookup either)", async () => {
-  const h = makeHarness({ run: makeRun({ path: ".github/workflows/other.yml" }) });
-  await n.run(h);
-  assert.equal(h.listCalls.length, 0);
-  assert.equal(h.created.length, 0);
-});
-
-test("run posts nothing when no single open PR matches the run head SHA", async () => {
-  for (const openPrs of [[], [makePr({ head: { ...makePr().head, sha: "c".repeat(40) } })], [makePr(), makePr({ number: 43 })]]) {
-    const h = makeHarness({ openPrs });
+  for (const run of [makeRun({ path: ".github/workflows/other.yml" }), makeRun({ conclusion: "startup_failure" })]) {
+    const h = makeHarness({ run });
     await n.run(h);
+    assert.equal(h.getCalls.length, 0);
     assert.equal(h.created.length, 0);
-    assert.match(h.logs.join("\n"), /no single open PR/);
   }
 });
 
-test("run posts nothing for a draft PR or a PR not based on staging-test", async () => {
-  for (const pr of [makePr({ draft: true }), makePr({ base: { ref: "main" } })]) {
-    const h = makeHarness({ openPrs: [pr] });
+test("run posts nothing when the PR cannot be read", async () => {
+  for (const opts of [{ prs: {} }, { getThrows: true }]) {
+    const h = makeHarness(opts);
+    await n.run(h);
+    assert.equal(h.created.length, 0);
+    assert.match(h.logs.join("\n"), /could not be read/);
+  }
+});
+
+test("run posts nothing for a draft, closed, fork or non-staging-test PR", async () => {
+  const sha = "a".repeat(40);
+  for (const pr of [
+    makePr({ draft: true }),
+    makePr({ state: "closed" }),
+    makePr({ base: { ref: "main", repo: { full_name: REPO } } }),
+    makePr({ head: { ref: "f", sha, repo: { full_name: "someone/fork" } } }),
+  ]) {
+    const h = makeHarness({ prs: { 42: pr } });
     await n.run(h);
     assert.equal(h.created.length, 0);
   }
@@ -181,8 +235,7 @@ test("run posts once, then deduplicates on the same head SHA", async () => {
 
   const sha = "e".repeat(40);
   const third = makeHarness({
-    run: makeRun({ head_sha: sha }),
-    openPrs: [makePr({ head: { ...makePr().head, sha } })],
+    prs: { 42: makePr({ head: { ...makePr().head, sha } }) },
     existingBodies: [first.created[0].body],
   });
   await n.run(third);

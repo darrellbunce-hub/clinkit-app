@@ -8,13 +8,16 @@ name: Notify on Claude PR ready
 #   the DEFAULT branch (`main`), and which runs with the default branch's code.
 #   A PR cannot change this file, the script it runs, or its permissions.
 #   This workflow is therefore INACTIVE until the founder promotes it to `main`.
+# - It acts only on runs whose event is `pull_request_target`. Those runs use
+#   the trigger definition from `main`. A run of a PR-edited copy of the
+#   trigger has event `pull_request` (or another event) and is ignored, even if
+#   it reuses the trigger's name, path and run name.
 # - The only code executed is `.github/scripts/claude-pr-ready-notification.cjs`
 #   checked out at `github.sha`, which for `workflow_run` is the latest commit on
 #   the default branch. Never check out `workflow_run.head_sha`/`head_branch`.
-# - It consumes NO artifacts or outputs from the triggering run. Every fact
-#   (PR number, base, draft, head repo, head SHA, title) is re-read from the
-#   GitHub API and validated in the script; PR text is only rendered as inert,
-#   sanitised Markdown.
+# - It consumes NO artifacts or outputs from the triggering run. It takes only
+#   a PR number from the run name, then re-reads the PR from the GitHub API and
+#   validates it; PR text is only rendered as inert, sanitised Markdown.
 # - Token: `issues: write` (one comment on queue issue #7), read-only otherwise.
 #   No secrets are referenced. It never approves, merges, deploys or calls an AI API.
 # - No `${{ }}` expression containing PR-controlled text is used in a `run:` step.
@@ -30,14 +33,14 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: claude-pr-ready-${{ github.event.workflow_run.head_sha }}
+  group: claude-pr-ready-${{ github.event.workflow_run.event }}-${{ github.event.workflow_run.display_title }}
   cancel-in-progress: false
 
 jobs:
   notify:
     if: >-
       github.repository == 'darrellbunce-hub/clinkit-app' &&
-      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.event == 'pull_request_target' &&
       github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 3

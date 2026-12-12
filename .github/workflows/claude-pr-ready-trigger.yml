@@ -3,17 +3,26 @@ name: Claude PR ready (trigger)
 # MOV-36. UNPRIVILEGED half of the PR-ready notification.
 #
 # Security boundary (docs/agents/claude-chatgpt-workflow.md §6.1):
-# - `pull_request` workflows run from the PR's merge commit, so a PR can edit
-#   this file. It is therefore given NO token permissions, no checkout, no
-#   secrets and no outputs/artifacts that anything trusts.
-# - Its only job is to complete. The privileged notifier
-#   (`claude-pr-completion-notification.yml`, `workflow_run`) runs from the
-#   default branch and re-derives every fact it uses from the GitHub API.
-# - Editing or deleting this file in a PR can at most suppress or spuriously
-#   request a notification; it cannot gain write access.
+# - Event is `pull_request_target`, NOT `pull_request`. GitHub loads a
+#   `pull_request_target` workflow definition from the DEFAULT branch (`main`),
+#   whatever the PR's base branch, so a PR cannot change this file, its
+#   permissions or its steps for its own run. (A `pull_request` workflow is
+#   loaded from the PR merge commit, which the PR controls.)
+# - Even so, it gets NO token permissions, no checkout of any ref, no secrets,
+#   no actions, no artifacts and no outputs. Its only job is to complete.
+# - Its run name carries only the PR number, a GitHub-assigned integer. The
+#   privileged notifier (`claude-pr-completion-notification.yml`,
+#   `workflow_run`) re-reads the PR from the API and validates everything.
+#
+# Activation: this file only takes effect from `main`. Since 2026-12-02 GitHub
+# blocks `pull_request_target` in public repositories unless an Actions event
+# policy explicitly allows it. Until the founder allows it for this file only,
+# runs end in `startup_failure` and the notifier does nothing (fails closed).
+
+run-name: "Claude PR ready #${{ github.event.pull_request.number }}"
 
 on:
-  pull_request:
+  pull_request_target:
     types: [opened, reopened, ready_for_review]
     branches:
       - staging-test
@@ -28,5 +37,5 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 1
     steps:
-      - name: Signal PR ready (no checkout, no permissions)
+      - name: Signal PR ready (no checkout, no permissions, no secrets)
         run: echo "PR-ready signal only. The trusted notifier validates via the API."

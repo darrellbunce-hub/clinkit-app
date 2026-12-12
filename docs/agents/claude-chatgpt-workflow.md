@@ -38,7 +38,7 @@ a bot or a PR.
 | 6 | Founder | GitHub issue #7 | Posts the §4 dispatch comment. Only `darrellbunce-hub` comments starting `/claude-start` are forwarded. |
 | 7 | Claude | Repo + Linear | Todo → In Progress. L2: posts a plan first (constitution §4.3). L3: approval per action. |
 | 8 | Claude | GitHub + Linear | PR to `staging-test` with the Linear ID in the title. Completion report (§5) as an `[Agent]` comment. PR linked to the issue. In Progress → In Review. |
-| 9 | GitHub Actions | Issue #7 | Automatic. See §6. |
+| 9 | GitHub Actions | Issue #7 | Automatic once activated (two founder actions, §6.1). Until then the `[Agent]` report is the handoff signal. |
 | 10 | ChatGPT, invoked by the founder | ChatGPT reads GitHub + Linear directly; findings recorded in Linear | The founder starts the review with the one-line prompt from the notification. ChatGPT fetches the PR and the issue itself. The `Review:` comment is posted only with founder approval (§6.3). |
 | 11 | Claude (re-dispatched by the founder) | Same branch + Linear | New commits only, then `[Agent] Review response` (`issue-tracker.md`, review handoff step 4). |
 | 12–13 | Founder only | GitHub + Linear | Merge, Done/Canceled, follow-ups. |
@@ -153,59 +153,119 @@ asks ChatGPT to.
 
 ### 6.1 Notification and its security boundary
 
-The notification is split into two workflows so that **code proposed by a PR never runs
-with a write-capable token**:
+**Goal.** No workflow definition in this design is loaded from a ref that a PR controls,
+and code proposed by a PR never runs with a write-capable token.
+
+Why the earlier design was not enough: a `pull_request` workflow is loaded from the PR's
+merge commit. A same-repository PR can therefore edit that workflow, including its
+`permissions:`, before it runs. A committed `permissions: {}` in such a file is not a
+boundary. For a same-repository PR (not a fork), GitHub caps the token only by the
+repository and organisation workflow-permission settings, and those settings could not be
+read from this session (see *Unverified* below). So the trigger no longer uses
+`pull_request`.
 
 | | `claude-pr-ready-trigger.yml` (unprivileged) | `claude-pr-completion-notification.yml` (privileged) |
 |---|---|---|
-| Event | `pull_request` (opened, reopened, ready_for_review) to `staging-test` | `workflow_run` on completion of the trigger |
-| Workflow file comes from | The PR merge commit, so the PR controls it | The default branch (`main`). GitHub ignores `workflow_run` files elsewhere. |
-| Code executed | One `echo`. No checkout. | `.github/scripts/claude-pr-ready-notification.cjs` checked out at `github.sha` (the default-branch commit), never at the PR head |
+| Event | `pull_request_target` (opened, reopened, ready_for_review) to `staging-test` | `workflow_run` on completion of the trigger |
+| Workflow file comes from | The **default branch** (`main`). Since GitHub's November 2025 change, `pull_request_target` always uses the default branch's definition, whatever the PR's base. | The default branch (`main`). GitHub ignores `workflow_run` files elsewhere. |
+| Code executed | One `echo`. No checkout of any ref. No actions. | `.github/scripts/claude-pr-ready-notification.cjs` checked out at `github.sha` (the default-branch commit), never at the PR head |
 | Token | `permissions: {}` | `contents: read`, `pull-requests: read`, `issues: write` |
 | Secrets | None referenced | None referenced |
-| Trusts from the other side | — | Nothing. No artifacts or outputs are read. |
+| Data passed across | The run name `Claude PR ready #<n>`, where `<n>` is the GitHub-assigned PR number | Takes only that number. No artifacts or outputs are read. |
 
 The privileged script treats the `workflow_run` payload as untrusted. Before it posts
 anything, it:
 
-1. checks that the triggering run was a successful `pull_request` run of exactly
-   `.github/workflows/claude-pr-ready-trigger.yml`, with its head in this repository, a
-   40-hex head SHA and a conservative branch-name pattern;
-2. re-reads the PR from the GitHub API (open PRs, base `staging-test`, head
-   `<owner>:<branch>`) and requires **exactly one** match whose head SHA equals the run's
-   head SHA;
-3. re-checks that this PR is open, not a draft, based on `staging-test` and from this
-   repository;
-4. deduplicates per PR and head SHA with a hidden marker, and runs under a concurrency
-   group per SHA.
+1. requires that the triggering run's event is **`pull_request_target`**, that it
+   concluded `success`, that its path is exactly
+   `.github/workflows/claude-pr-ready-trigger.yml`, that it ran in this repository, and
+   that its run name matches `^Claude PR ready #([1-9][0-9]{0,6})$`;
+2. re-reads that PR by number from the GitHub API (`pulls.get`);
+3. requires that the PR has that number and is open, not a draft, based on
+   `staging-test` in this repository, with its head in this repository and a 40-hex head
+   SHA;
+4. deduplicates per PR and API head SHA with a hidden marker. Runs are serialised per
+   event and run name with a concurrency group.
 
-Any failed check means nothing is posted. PR text (title, branch, body) is rendered only
-as sanitised, inert Markdown: no mentions, links, HTML or line-leading `/claude-start`.
-No `${{ }}` expression containing PR text appears in a `run:` step.
+It does **not** use the run's `head_sha`, `head_branch`, `head_repository` or
+`pull_requests`. For a `pull_request_target` run these describe the default-branch
+context rather than the PR. The exact values were not verified live, so the design does
+not depend on them. Any failed check means nothing is posted. PR text (title, branch,
+body) is rendered only as sanitised, inert Markdown: no mentions, links, HTML or
+line-leading `/claude-start`. No `${{ }}` expression containing PR text appears in either
+workflow. The trigger's only expression is the PR number.
+
+**Why event `pull_request_target` is the trust anchor.** `workflow_run` filters by
+workflow *name*, and a PR can add a `pull_request` workflow with the same name, the same
+file path and even the same run name. GitHub reports such a run with event
+`pull_request`. The notifier's job condition and the script both reject every event
+other than `pull_request_target`. A `pull_request_target` run can only come from a
+definition on `main`. So a PR-edited trigger cannot make the notifier act. This does not
+depend on what the trigger file inside the PR says.
 
 What a PR can and cannot do:
 
-- It **can** edit or delete the trigger. At most this suppresses a notification, or asks
-  the notifier to check a run, which the notifier then validates against the API.
-- It **cannot** change the notifier, its script, its permissions or the code it runs,
-  because those come from `main`.
-- Same-repository PR workflows can reference repository secrets. That is true of any
-  `pull_request` workflow and is not widened here; this design references no secrets.
+- It **cannot** change the trigger, the notifier, the script or their permissions for
+  its own runs, because all three come from `main`.
+- It **can** add or edit an ordinary `pull_request` workflow in its own tree. The
+  notifier ignores that workflow's runs. Whether such a workflow can request a write
+  token is a **repository-wide** property that this PR cannot remove, and it is not
+  specific to this design (see *Residual risks*).
+- Fork PRs: `pull_request_target` runs for them, but the job is skipped, and the script
+  independently rejects heads outside this repository.
 
-**Activation.** `workflow_run` only fires from the default branch. The notifier is
-therefore **inactive until the founder promotes both files to `main`**. The trigger must
-also be on `staging-test` (or in the PR) to run for PRs that target `staging-test`.
-Promotion is a founder decision. Until then, Claude's `[Agent]` completion report on
-the Linear issue is the handoff signal.
+**Activation — two founder actions are needed. Until both are done, nothing is posted.**
+
+1. **Promote** both workflow files and the script to `main`. `pull_request_target` and
+   `workflow_run` definitions are only read from the default branch. Merging into
+   `staging-test` alone activates nothing.
+2. **Allow `pull_request_target` for this one file.** Since 2 December 2026 GitHub blocks
+   `pull_request_target` by default in public repositories, and this repository is
+   public. A blocked run ends in `startup_failure`, and the notifier then does nothing
+   (fails closed). Allowing it needs an Actions event policy that explicitly allows
+   `pull_request_target`, targeted at `.github/workflows/claude-pr-ready-trigger.yml`
+   only. This is a repository setting. Claude has not changed it and must not.
+
+Until then, Claude's `[Agent]` completion report on the Linear issue is the handoff
+signal.
+
+**Residual risks and unverified settings**
+
+- **Repository workflow-token policy: unverified.** The Actions permission endpoints
+  (`actions/permissions`, `actions/permissions/workflow`) are blocked for agent sessions,
+  so the default and maximum token permissions were not read. The repository is owned by
+  a user account, so no organisation policy is expected. That too is unverified.
+- **Any same-repository PR can add a `pull_request` workflow.** Per GitHub's
+  documentation, for non-fork PRs the `permissions:` key can request write scopes. The
+  only actors who can do this already have push access, and pushing a workflow file also
+  needs the `workflow` scope. A durable fix is a repository-level control, which needs a
+  founder decision: for example a ruleset that restricts changes to `.github/workflows/**`,
+  or an Actions policy, if available, that caps token permissions.
+- **`main` is not protected.** The API reports no branch protection and no rulesets on
+  `main` or `staging-test`. The design trusts `main`, so its guarantees are only as strong
+  as the control over pushes to `main`. Protecting `main` is a founder decision.
+- **Payload semantics not exercised live.** The `workflow_run` fields for a
+  `pull_request_target` run (`event`, `path`, `display_title`, `conclusion`) are taken
+  from GitHub's documentation and are covered by unit tests with mocked payloads only.
+  If any differs in practice, the notifier fails closed: it posts nothing and logs the
+  reason.
+- Actions are pinned by major tag, not by SHA.
 
 Tests (no new dependencies, `node:test`):
 
 - `node --test .github/scripts/claude-pr-ready-notification.test.mjs` covers run-payload
-  validation, API re-checks, deduplication and sanitisation.
-- `node --test .github/scripts/claude-pr-ready-workflows.test.mjs` contains static checks
-  that pin the boundary: trigger has no permissions, checkout or secrets; notifier is
-  `workflow_run` only, has exact permissions, checks out `github.sha`, reads no
-  artifacts; and no workflow combines a PR trigger with a write permission.
+  validation, the trust boundary and the API re-checks, deduplication and sanitisation.
+  The trust-boundary tests show that runs reported as `pull_request` (or any other
+  non-`pull_request_target` event) are rejected before any API call, even when they copy
+  the trusted run's name, path and run name exactly. They also show that the run's
+  `head_sha` and `head_branch` never select the PR or the marker.
+- `node --test .github/scripts/claude-pr-ready-workflows.test.mjs` checks the files as
+  they will be loaded from `main`. The trigger is `pull_request_target` only, with no
+  permissions, actions, checkout, secrets or PR-text expressions. Its run name matches
+  what the script accepts. The notifier is `workflow_run` only, gated on
+  `pull_request_target`, with exact permissions; it checks out `github.sha` and reads no
+  artifacts. These static checks cannot speak for a PR-edited copy of a file. That
+  boundary is the event check above.
 
 ### 6.2 Review procedure (ChatGPT, manual, invoked by the founder)
 
