@@ -113,6 +113,9 @@ Linear is where the handoff and the findings are recorded.
      - the PR link, base branch and SHA, task branch and full SHA;
      - a summary, the checks run with results, and the checks not run;
      - what the reviewer should focus on, and any open founder decisions.
+   The structured format, which also serves as the completion report, is in
+   [`claude-chatgpt-workflow.md`](./claude-chatgpt-workflow.md) §5. The PR-ready
+   notification on GitHub issue #7 is described in §6 of that file.
 2. **Findings.** The founder adds the reviewer's findings as Linear comments that start
    with `Review:`. Only comments that start with `Review:` count as review findings.
    Comments that start with `[Agent]` never do.
