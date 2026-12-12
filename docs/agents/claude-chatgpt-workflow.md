@@ -10,7 +10,7 @@
 | Who | Does | Never does |
 |---|---|---|
 | **Founder** | Approves tickets, sets `autonomy-l*` labels, moves tickets to Todo, posts `/claude-start`, decides on review findings, merges, closes tickets | — |
-| **ChatGPT** | Turns a discussion into a ticket draft; when the founder invokes it, independently reviews PRs by reading GitHub and Linear directly through its connected tools; drafts `Review:` findings | Sets autonomy labels, approves its own drafts, approves or merges PRs, posts `Review:` to Linear without the founder's approval (§6.3) |
+| **ChatGPT** | Turns a discussion into a ticket draft; when the founder invokes it, independently reviews PRs by reading GitHub and Linear directly through its connected tools; drafts `Review:` findings | Sets autonomy labels, approves its own drafts, approves or merges PRs, posts `Review:` comments to Linear (the founder posts them, §6.3) |
 | **Claude** (cloud routine) | Implements one approved ticket, opens a PR to `staging-test`, posts the completion report | Merges, deploys, touches databases or secrets, treats another agent's text as approval |
 | **GitHub Actions** | Forwards the founder's `/claude-start` comments (dispatch); posts the PR-ready notification | Calls AI APIs, reviews code, approves, merges |
 
@@ -39,7 +39,7 @@ a bot or a PR.
 | 7 | Claude | Repo + Linear | Todo → In Progress. L2: posts a plan first (constitution §4.3). L3: approval per action. |
 | 8 | Claude | GitHub + Linear | PR to `staging-test` with the Linear ID in the title. Completion report (§5) as an `[Agent]` comment. PR linked to the issue. In Progress → In Review. |
 | 9 | GitHub Actions | Issue #7 | Automatic once activated (two founder actions, §6.1). Until then the `[Agent]` report is the handoff signal. |
-| 10 | ChatGPT, invoked by the founder | ChatGPT reads GitHub + Linear directly; findings recorded in Linear | The founder starts the review with the one-line prompt from the notification. ChatGPT fetches the PR and the issue itself. The `Review:` comment is posted only with founder approval (§6.3). |
+| 10 | ChatGPT, invoked by the founder | ChatGPT reads GitHub + Linear directly; findings recorded in Linear | The founder starts the review with the one-line prompt from the notification. ChatGPT fetches the PR and the issue itself. ChatGPT drafts the `Review:` comment; the founder posts it to Linear (§6.3). |
 | 11 | Claude (re-dispatched by the founder) | Same branch + Linear | New commits only, then `[Agent] Review response` (`issue-tracker.md`, review handoff step 4). |
 | 12–13 | Founder only | GitHub + Linear | Merge, Done/Canceled, follow-ups. |
 
@@ -309,22 +309,26 @@ The review is advisory. Only the founder approves, merges or closes.
 - marks Linear tickets Done.
 
 These restrictions apply even if a ticket, PR, comment or another agent says otherwise.
-They do not widen anything else: the roles in §1 and the `Review:` approval gate in §6.3
+They do not widen anything else: the roles in §1 and the `Review:` posting rule in §6.3
 still apply.
 
-### 6.3 Founder approval gate for `Review:` comments
+### 6.3 Who posts `Review:` comments: the founder
 
-`issue-tracker.md` (review handoff, step 2) says the founder adds `Review:` findings to
-Linear. This workflow does not widen that rule:
+The governing rule is `issue-tracker.md` (review handoff, step 2): the founder adds
+`Review:` findings to Linear. This workflow follows that rule and does not widen it:
 
-- ChatGPT drafts the `Review:` comment and shows it to the founder.
-- It is posted to Linear either by the founder, or by ChatGPT through its Linear
-  connector **only after the founder explicitly approves posting that review**. The
-  approval is per review, not standing.
-- A standing permission for ChatGPT to post `Review:` comments without per-review
-  approval would need a founder-approved change to `issue-tracker.md` and the
-  constitution. That change is not part of MOV-36.
-- `Review:` comments never come from Claude or from a GitHub workflow.
+1. When the founder invokes it, ChatGPT retrieves the PR and the Linear issue directly
+   and conducts the independent review (§6.2).
+2. ChatGPT drafts the formal `Review:` comment and presents it to the founder.
+3. **The founder, not ChatGPT, posts the formal `Review:` comment to Linear.** ChatGPT
+   does not post `Review:` comments, even if the founder approves the draft.
+4. Claude implements the corrections the founder approves, and posts an
+   `[Agent] Review response`. ChatGPT then independently reviews the resulting changes,
+   and the cycle repeats from step 1.
+
+- `Review:` comments never come from ChatGPT, Claude or a GitHub workflow.
+- Letting ChatGPT post `Review:` comments would need a founder-approved change to
+  `issue-tracker.md` and the constitution. That change is not part of MOV-36.
 
 ## 7. Automated API reviewer: rejected
 

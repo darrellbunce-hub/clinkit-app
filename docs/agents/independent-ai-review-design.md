@@ -15,7 +15,7 @@
   [`claude-chatgpt-workflow.md`](./claude-chatgpt-workflow.md) §6.
 - ChatGPT is not an always-on background agent. No review happens until the founder asks
   for one.
-- Posting a `Review:` comment to Linear stays behind a per-review founder approval gate
+- ChatGPT drafts the `Review:` comment; the founder posts it to Linear
   (`claude-chatgpt-workflow.md` §6.3, `issue-tracker.md` review handoff step 2).
 
 ## Why the earlier draft is not active
