@@ -90,7 +90,10 @@ test("notification links PR, Linear issue, branch, SHA and asks for independent 
   assert.match(body, new RegExp("a".repeat(40)));
   assert.match(body, /Independent review required/);
   assert.match(body, /`Review:`/);
-  assert.match(body, /must not post it until the founder explicitly approves that review/);
+  assert.match(body, /ChatGPT drafts the `Review:` comment; the founder posts it to Linear/);
+  assert.match(body, /ChatGPT does not post `Review:` comments, even after the founder approves the draft/);
+  assert.doesNotMatch(body, /must not post it until/);
+  assert.doesNotMatch(body, /ChatGPT may (?:post|draft the `Review:` comment but)/);
   assert.match(body, /§6\.3/);
   assert.match(body, /through its connected GitHub and Linear tools/);
   assert.match(body, /does not approve, merge or deploy/);
