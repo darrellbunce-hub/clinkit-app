@@ -1,0 +1,32 @@
+name: Claude PR ready (trigger)
+
+# MOV-36. UNPRIVILEGED half of the PR-ready notification.
+#
+# Security boundary (docs/agents/claude-chatgpt-workflow.md §6.1):
+# - `pull_request` workflows run from the PR's merge commit, so a PR can edit
+#   this file. It is therefore given NO token permissions, no checkout, no
+#   secrets and no outputs/artifacts that anything trusts.
+# - Its only job is to complete. The privileged notifier
+#   (`claude-pr-completion-notification.yml`, `workflow_run`) runs from the
+#   default branch and re-derives every fact it uses from the GitHub API.
+# - Editing or deleting this file in a PR can at most suppress or spuriously
+#   request a notification; it cannot gain write access.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+    branches:
+      - staging-test
+
+permissions: {}
+
+jobs:
+  signal:
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 1
+    steps:
+      - name: Signal PR ready (no checkout, no permissions)
+        run: echo "PR-ready signal only. The trusted notifier validates via the API."

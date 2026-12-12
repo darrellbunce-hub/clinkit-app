@@ -1,19 +1,28 @@
 name: Notify on Claude PR ready
 
-# MOV-36. Supersedes the proposal in PR #9 (same file path on purpose, so both
-# cannot run side by side). For `pull_request` events GitHub runs the workflow
-# file from the PR's merge commit, so this file must live on `staging-test` to
-# fire for PRs targeting `staging-test`.
+# MOV-36. PRIVILEGED half of the PR-ready notification. Supersedes the
+# proposal in PR #9 (same file path on purpose, so both cannot run side by side).
 #
-# Notification only: it posts to the agent queue issue (#7) and never approves,
-# merges, deploys, calls an AI API or reads secrets. Its comments are authored
-# by github-actions[bot], which the dispatch workflow does not accept.
+# Security boundary (docs/agents/claude-chatgpt-workflow.md §6.1):
+# - Triggered by `workflow_run`, which GitHub only honours for workflow files on
+#   the DEFAULT branch (`main`), and which runs with the default branch's code.
+#   A PR cannot change this file, the script it runs, or its permissions.
+#   This workflow is therefore INACTIVE until the founder promotes it to `main`.
+# - The only code executed is `.github/scripts/claude-pr-ready-notification.cjs`
+#   checked out at `github.sha`, which for `workflow_run` is the latest commit on
+#   the default branch. Never check out `workflow_run.head_sha`/`head_branch`.
+# - It consumes NO artifacts or outputs from the triggering run. Every fact
+#   (PR number, base, draft, head repo, head SHA, title) is re-read from the
+#   GitHub API and validated in the script; PR text is only rendered as inert,
+#   sanitised Markdown.
+# - Token: `issues: write` (one comment on queue issue #7), read-only otherwise.
+#   No secrets are referenced. It never approves, merges, deploys or calls an AI API.
+# - No `${{ }}` expression containing PR-controlled text is used in a `run:` step.
 
 on:
-  pull_request:
-    types: [opened, reopened, ready_for_review]
-    branches:
-      - staging-test
+  workflow_run:
+    workflows: ["Claude PR ready (trigger)"]
+    types: [completed]
 
 permissions:
   contents: read
@@ -21,21 +30,22 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: claude-pr-ready-${{ github.event.pull_request.number }}
+  group: claude-pr-ready-${{ github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 
 jobs:
   notify:
-    # Same-repository, non-draft PRs only.
     if: >-
-      github.event.pull_request.draft == false &&
-      github.event.pull_request.head.repo.full_name == github.repository
+      github.repository == 'darrellbunce-hub/clinkit-app' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 3
     steps:
-      - name: Check out notification script only
+      - name: Check out trusted notification script (default branch only)
         uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
           sparse-checkout-cone-mode: false

@@ -22,8 +22,8 @@ above define them explicitly.
 | [`safety-hooks.md`](./safety-hooks.md) | The local hook that blocks destructive Git commands and PR merges |
 | [`triage-labels.md`](./triage-labels.md) | The triage label vocabulary, kept separate from autonomy labels |
 | [`domain.md`](./domain.md) | Glossary, ADRs, terminology register and founder decisions |
-| [`claude-chatgpt-workflow.md`](./claude-chatgpt-workflow.md) | End-to-end ticket intake, dispatch via issue #7, Claude completion report, PR-ready notification and independent review |
-| [`independent-ai-review-design.md`](./independent-ai-review-design.md) | Gated design and cost estimate for an OpenAI API-backed reviewer (not enabled) |
+| [`claude-chatgpt-workflow.md`](./claude-chatgpt-workflow.md) | End-to-end ticket intake, dispatch via issue #7, Claude completion report, PR-ready notification (and its security boundary) and manual independent review |
+| [`independent-ai-review-design.md`](./independent-ai-review-design.md) | Decision record: the paid OpenAI API reviewer was rejected; manual ChatGPT review is the adopted zero-cost route |
 
 ## Skill routing
 
