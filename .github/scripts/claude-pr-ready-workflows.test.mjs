@@ -126,3 +126,22 @@ test("the script never evaluates PR content or reads run head fields", () => {
   assert.doesNotMatch(script, /listWorkflowRunArtifacts|downloadArtifact|repos\.getContent/);
   assert.doesNotMatch(script, /head_sha|head_branch|head_repository|pull_requests/, "run head fields are not trusted");
 });
+
+test("every action in every workflow is pinned to a full-length commit SHA (MOV-37)", () => {
+  // A tag or branch ref (e.g. @v4) is mutable; a 40-hex commit SHA is not.
+  // Local actions (./path) and docker:// images are not used here and are rejected too.
+  for (const f of readdirSync(wfDir).filter((x) => /\.ya?ml$/.test(x))) {
+    const uses = [...code(read(f)).matchAll(/^\s*-?\s*uses:\s*(\S+)/gm)].map((m) => m[1]);
+    for (const ref of uses) {
+      assert.match(ref, /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_./-]+@[0-9a-f]{40}$/, `${f}: ${ref} is not pinned to a full commit SHA`);
+    }
+  }
+});
+
+test("notifier pins exactly the agreed action commits, with the version noted (MOV-37)", () => {
+  const uses = [...read("claude-pr-completion-notification.yml").matchAll(/^\s*-?\s*uses:\s*(.+)$/gm)].map((m) => m[1].trim());
+  assert.deepEqual(uses, [
+    "actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4",
+    "actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7",
+  ]);
+});

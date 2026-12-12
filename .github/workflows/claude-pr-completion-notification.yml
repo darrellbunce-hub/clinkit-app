@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 3
     steps:
       - name: Check out trusted notification script (default branch only)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
@@ -54,7 +54,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Notify MoveLoop agent queue
-        uses: actions/github-script@v7
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         with:
           script: |
             const notification = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/claude-pr-ready-notification.cjs`);
