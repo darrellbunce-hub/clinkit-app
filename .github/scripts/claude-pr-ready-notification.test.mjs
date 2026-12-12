@@ -90,6 +90,9 @@ test("notification links PR, Linear issue, branch, SHA and asks for independent 
   assert.match(body, new RegExp("a".repeat(40)));
   assert.match(body, /Independent review required/);
   assert.match(body, /`Review:`/);
+  assert.match(body, /must not post it until the founder explicitly approves that review/);
+  assert.match(body, /§6\.3/);
+  assert.match(body, /through its connected GitHub and Linear tools/);
   assert.match(body, /does not approve, merge or deploy/);
   assert.ok(body.includes(n.markerFor(makePr())));
 });
