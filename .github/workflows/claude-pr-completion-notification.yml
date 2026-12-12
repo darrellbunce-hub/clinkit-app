@@ -1,0 +1,48 @@
+name: Notify on Claude PR ready
+
+# MOV-36. Supersedes the proposal in PR #9 (same file path on purpose, so both
+# cannot run side by side). For `pull_request` events GitHub runs the workflow
+# file from the PR's merge commit, so this file must live on `staging-test` to
+# fire for PRs targeting `staging-test`.
+#
+# Notification only: it posts to the agent queue issue (#7) and never approves,
+# merges, deploys, calls an AI API or reads secrets. Its comments are authored
+# by github-actions[bot], which the dispatch workflow does not accept.
+
+on:
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+    branches:
+      - staging-test
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+concurrency:
+  group: claude-pr-ready-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  notify:
+    # Same-repository, non-draft PRs only.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check out notification script only
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+          sparse-checkout-cone-mode: false
+
+      - name: Notify MoveLoop agent queue
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const notification = require(`${process.env.GITHUB_WORKSPACE}/.github/scripts/claude-pr-ready-notification.cjs`);
+            await notification.run({ github, context, core });
