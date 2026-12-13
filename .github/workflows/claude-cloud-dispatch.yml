@@ -1,0 +1,48 @@
+name: Dispatch Claude Code cloud routine
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    # This dedicated issue is the only entry point. Accept commands only from the repository owner.
+    if: >-
+      github.event.issue.number == 7 &&
+      github.event.issue.pull_request == null &&
+      github.event.comment.user.login == 'darrellbunce-hub' &&
+      startsWith(github.event.comment.body, '/claude-start')
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Trigger Claude Code cloud routine
+        env:
+          ROUTINE_FIRE_URL: ${{ secrets.CLAUDE_ROUTINE_FIRE_URL }}
+          ROUTINE_FIRE_TOKEN: ${{ secrets.CLAUDE_ROUTINE_FIRE_TOKEN }}
+          COMMAND_TEXT: ${{ github.event.comment.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${ROUTINE_FIRE_URL}" || -z "${ROUTINE_FIRE_TOKEN}" ]]; then
+            echo "::error::Claude routine secrets are not configured."
+            exit 1
+          fi
+
+          payload="$(jq -n --arg text "${COMMAND_TEXT}" '{text: $text}')"
+          response="$(curl --silent --show-error --fail-with-body \
+            --request POST "${ROUTINE_FIRE_URL}" \
+            --header "Authorization: Bearer ${ROUTINE_FIRE_TOKEN}" \
+            --header "anthropic-version: 2026-10-21" \
+            --header "Content-Type: application/json" \
+            --data "${payload}")"
+
+          session_url="$(jq -r '.claude_code_session_url // empty' <<< "${response}")"
+          if [[ -z "${session_url}" ]]; then
+            echo "::error::Claude routine did not return a session URL."
+            exit 1
+          fi
+
+          echo "Claude Code cloud session created: ${session_url}"
