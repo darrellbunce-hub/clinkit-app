@@ -331,3 +331,199 @@ for (const f of advisorFiles) {
     assert.doesNotMatch(front, /permissionMode|mcpServers/);
   });
 }
+
+// ---- regression: secret names are hidden from Read, Grep AND Glob ------------
+// PR #15 review: a directory Grep (e.g. type md) or a Glob could reach or list
+// files such as credentials.md that a direct Read refuses.
+
+const { isSecretName, _setMaxScanEntriesForTests } = require('./guard-advisor-readonly.cjs');
+
+const FIX = fs.mkdtempSync(path.join(os.tmpdir(), 'advisor-guard-fixture-'));
+function mk(rel, body = 'x') {
+  const p = path.join(FIX, rel);
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, body);
+  return p;
+}
+test.after(() => fs.rmSync(FIX, { recursive: true, force: true }));
+
+const SECRET_DOC_NAMES = [
+  'credentials.md', 'Credentials.MD', 'secrets.md', 'secret.md', 'private-notes.md',
+  'my_private_notes.txt', 'api-keys.md', 'apikey.txt', 'api_key.md', 'db-password.txt',
+  'passwords.csv', 'wifi passwd.txt', 'github-token.txt', 'access_token.md', 'tokens.md',
+  'recovery-codes.md', 'backup_codes.txt', 'seed-phrase.md', 'mnemonic.txt', 'creds.md',
+  'aws.credentials.md', 'team.secrets.md', '.env', '.env.local', 'prod.env',
+  'database.credential', 'server.key', 'settings.json', '.mcp.json', 'private-key.md',
+];
+const CLEAN_NAMES = [
+  'plan.md', 'pricing.md', 'privacy-policy.md', 'secretary-notes.md', 'credentialing-process.md',
+  'tokenomics.md', 'design-notes.md', 'page.tsx', 'verify-auth-password-policy.ts',
+  'password-strength.ts', 'private-route.tsx',
+];
+
+test('isSecretName: secret-like names', () => {
+  for (const n of SECRET_DOC_NAMES) assert.equal(isSecretName(n), true, n);
+  assert.equal(isSecretName('secrets', { isDir: true }), true);
+  assert.equal(isSecretName('credentials', { isDir: true }), true);
+  assert.equal(isSecretName('.git', { isDir: true }), true);
+  assert.equal(isSecretName('secrets.ts'), true, 'strict words apply to code too');
+});
+
+test('isSecretName: ordinary names stay readable', () => {
+  for (const n of CLEAN_NAMES) assert.equal(isSecretName(n), false, n);
+  assert.equal(isSecretName('forgot-password', { isDir: true }), false);
+  assert.equal(isSecretName('reset-password', { isDir: true }), false);
+  assert.equal(isSecretName('private', { isDir: true }), false);
+});
+
+// One folder per secret name, each also holding a clean file.
+SECRET_DOC_NAMES.forEach((name, i) => {
+  const dir = path.join(FIX, 'each', `case-${i}`); // neutral folder name
+  test(`consistent refusal for "${name}": Read, Grep (type, glob) and Glob`, () => {
+    const secret = mk(path.relative(FIX, path.join(dir, name)));
+    mk(path.relative(FIX, path.join(dir, 'plan.md')));
+    assertBlocked(advisor('Read', { file_path: secret }), {}, 'Read');
+    assertBlocked(advisor('Glob', { pattern: '**/*', path: dir }), {}, 'Glob **/*');
+    assertBlocked(advisor('Glob', { pattern: '*', path: dir }), {}, 'Glob *');
+    const ext = /\.([^.]+)$/.exec(name);
+    if (ext) {
+      assertBlocked(advisor('Glob', { pattern: `*.${ext[1]}`, path: dir }), {}, 'Glob by extension');
+      assertBlocked(advisor('Glob', { pattern: `**/*.${ext[1].toUpperCase()}`, path: dir }), {}, 'Glob upper-case extension');
+    }
+    if (/\.(md|txt|csv)$/i.test(name)) {
+      const e = /\.([^.]+)$/.exec(name)[1].toLowerCase();
+      if (e !== 'csv') assertBlocked(advisor('Grep', { pattern: 'x', path: dir, type: e === 'md' ? 'md' : 'txt' }), {}, 'Grep type');
+      assertBlocked(advisor('Grep', { pattern: 'x', path: dir, glob: `**/*.${e}` }), {}, 'Grep glob');
+      assertBlocked(advisor('Grep', { pattern: 'x', path: dir, glob: `*.{${e},ts}` }), {}, 'Grep brace glob');
+    }
+    assertAllowed(advisor('Read', { file_path: path.join(dir, 'plan.md') }), {}, 'clean Read in same folder');
+    assertAllowed(advisor('Glob', { pattern: 'plan.*', path: dir }), {}, 'Glob that cannot reach the secret');
+    assertAllowed(advisor('Grep', { pattern: 'x', path: dir, glob: 'plan.md' }), {}, 'Grep that cannot reach the secret');
+  });
+});
+
+test('the reported examples: credentials.md, secrets.md, private-notes.md via Grep type md', () => {
+  const dir = path.join(FIX, 'reported');
+  for (const n of ['notes.md', 'credentials.md', 'secrets.md', 'private-notes.md']) mk(path.relative(FIX, path.join(dir, n)));
+  const r = decide(advisor('Grep', { pattern: 'x', path: dir, type: 'md' }));
+  assert.equal(r.block, true);
+  for (const n of ['credentials', 'secrets', 'private-notes']) assert.ok(!r.reason.includes(n), `reason must not name ${n}`);
+  const g = decide(advisor('Glob', { pattern: '**/*.md', path: dir }));
+  assert.equal(g.block, true);
+  for (const n of ['credentials', 'secrets', 'private-notes']) assert.ok(!g.reason.includes(n), `reason must not name ${n}`);
+});
+
+test('files inside a secret-named folder are refused everywhere', () => {
+  const dir = path.join(FIX, 'nested');
+  const inner = mk('nested/sub/secrets/notes.md');
+  mk('nested/sub/credentials/readme.txt');
+  mk('nested/plan.md');
+  assertBlocked(advisor('Read', { file_path: inner }));
+  assertBlocked(advisor('Grep', { pattern: 'x', path: dir, type: 'md' }));
+  assertBlocked(advisor('Grep', { pattern: 'x', path: dir, glob: '**/*.txt' }));
+  assertBlocked(advisor('Glob', { pattern: '**/notes.md', path: dir }));
+  assertBlocked(advisor('Glob', { pattern: '**/*', path: dir }));
+  assertBlocked(advisor('Glob', { pattern: '**/*', path: path.join(dir, 'sub', 'secrets') }));
+  assertAllowed(advisor('Glob', { pattern: 'plan.md', path: dir }));
+});
+
+test('hidden secret files (.env) are found by the scan, not only visible ones', () => {
+  const dir = path.join(FIX, 'hidden');
+  mk('hidden/.env.production');
+  mk('hidden/readme.md');
+  assertBlocked(advisor('Glob', { pattern: '**/*', path: dir }));
+  assertBlocked(advisor('Glob', { pattern: '.*', path: dir }));
+  assertAllowed(advisor('Glob', { pattern: '*.md', path: dir }));
+  assertAllowed(advisor('Grep', { pattern: 'x', path: dir, type: 'md' }));
+});
+
+test('ordinary auth code is not mistaken for secrets', () => {
+  const dir = path.join(FIX, 'app');
+  mk('app/forgot-password/page.tsx');
+  mk('app/reset-password/page.tsx');
+  mk('app/lib/verify-auth-password-policy.ts');
+  mk('app/private-route.tsx');
+  assertAllowed(advisor('Grep', { pattern: 'x', path: dir, type: 'ts' }));
+  assertAllowed(advisor('Grep', { pattern: 'x', path: dir, glob: '**/*.tsx' }));
+  assertAllowed(advisor('Glob', { pattern: '**/*', path: dir }));
+  assertAllowed(advisor('Read', { file_path: path.join(dir, 'forgot-password', 'page.tsx') }));
+  mk('app/lib/secrets.ts');
+  assertBlocked(advisor('Grep', { pattern: 'x', path: dir, type: 'ts' }), {}, 'strict word in code file');
+  assertBlocked(advisor('Glob', { pattern: '**/*.ts', path: dir }));
+});
+
+test('Glob pattern forms that could reach secrets are refused', () => {
+  const dir = path.join(FIX, 'patterns');
+  mk('patterns/credentials.md');
+  mk('patterns/plan.md');
+  for (const pattern of ['*.md', '*.MD', '**/*.md', '[cs]*.md', 'c*', '*.{md,txt}', '**', '**/', '{a/b,c}/*', '?redentials.md']) {
+    assertBlocked(advisor('Glob', { pattern, path: dir }), {}, pattern);
+  }
+  for (const pattern of ['plan.*', 'p*.md', '?lan.md', '[p]lan.md', '*.txt']) {
+    assertAllowed(advisor('Glob', { pattern, path: dir }), {}, pattern);
+  }
+  for (const pattern of ['**/*credential*', '**/*secret*', '**/.env*', '**/*token*', '**/*.pem']) {
+    assertBlocked(advisor('Glob', { pattern, path: path.join(FIX, 'app') }), {}, `secret word ${pattern}`);
+  }
+  for (const pattern of [path.join(dir, '*.md'), '/c/Users/*', '~/*', '%LOCALAPPDATA%/*', '\\\\server\\share\\*']) {
+    assertBlocked(advisor('Glob', { pattern, path: dir }), {}, `absolute ${pattern}`);
+  }
+});
+
+test('Grep without path scans the session folder (cwd)', () => {
+  const dir = path.join(FIX, 'cwdcase');
+  mk('cwdcase/credentials.md');
+  const p = advisor('Grep', { pattern: 'x', type: 'md' });
+  p.cwd = dir;
+  assertBlocked(p);
+  const g = advisor('Glob', { pattern: '**/*.md' });
+  g.cwd = dir;
+  assertBlocked(g);
+});
+
+test('Grep and Glob path given as a relative, Git Bash or mixed-case path', () => {
+  const dir = path.join(FIX, 'forms');
+  mk('forms/secrets.md');
+  const gitBash = dir.replace(/^([A-Za-z]):\\/, (m, d) => `/${d.toLowerCase()}/`).replace(/\\/g, '/');
+  for (const p of [gitBash, dir.toUpperCase(), `${dir}${path.sep}.${path.sep}`, path.join(dir, 'x', '..')]) {
+    assertBlocked(advisor('Grep', { pattern: 'x', path: p, type: 'md' }), {}, p);
+    assertBlocked(advisor('Glob', { pattern: '*.md', path: p }), {}, p);
+  }
+  const rel = advisor('Glob', { pattern: '*.md', path: 'forms' });
+  rel.cwd = FIX;
+  assertBlocked(rel);
+});
+
+test('a folder too large to check is refused (fail closed)', () => {
+  const dir = path.join(FIX, 'big');
+  for (let i = 0; i < 12; i++) mk(`big/f${i}.md`);
+  _setMaxScanEntriesForTests(10);
+  try {
+    const r = decide(advisor('Glob', { pattern: '*.md', path: dir }));
+    assert.equal(r.block, true);
+    assert.match(r.reason, /too large/);
+    assertBlocked(advisor('Grep', { pattern: 'x', path: dir, type: 'md' }));
+  } finally {
+    _setMaxScanEntriesForTests(30000);
+  }
+  assertAllowed(advisor('Glob', { pattern: '*.md', path: dir }));
+});
+
+test('a symlinked folder that a search could follow is refused', (t) => {
+  const dir = path.join(FIX, 'links');
+  mk('links/plan.md');
+  mk('elsewhere/credentials.md');
+  try {
+    fs.symlinkSync(path.join(FIX, 'elsewhere'), path.join(dir, 'linked'), 'junction');
+  } catch {
+    t.skip('this machine cannot create a link');
+    return;
+  }
+  assertBlocked(advisor('Glob', { pattern: '**/*', path: dir }));
+  assertBlocked(advisor('Grep', { pattern: 'x', path: dir, type: 'md' }));
+});
+
+test('a folder that contains a credential folder is refused for Glob too', () => {
+  assertBlocked(advisor('Glob', { pattern: '*.md', path: HOME }));
+  assertBlocked(advisor('Glob', { pattern: '**/*.md', path: CLAUDE }));
+});

@@ -148,7 +148,35 @@ const SECRET_NAME_PATTERNS = [
   /\.secrets?(\..*)?$/,
   /^service[-_]?account.*\.json$/,
   /^hosts\.yml$/, // gh CLI token store
+  // Secret words as a separate part of a name, in any file type:
+  // credentials.md, secrets.md, private-notes.md, api-keys.txt,
+  // db-password.txt, github-token.txt, recovery-codes.md ...
+  /(^|[-_. ])(privkey|private[-_ ]keys?|secrets?|credentials?|creds|apikeys?|api[-_ ]keys?|recovery[-_ ]codes?|backup[-_ ]codes?|seed[-_ ]phrase|mnemonic)([-_. ]|$)/,
+  /(^|[-_. ])(access|auth|api|github|gh|bearer|refresh|oauth|bot|slack|npm|pat|session)[-_ ]?tokens?([-_. ]|$)/,
+  /^tokens?(\.[a-z0-9]+)?$/,
 ];
+
+// Weaker words that also name ordinary code (forgot-password/page.tsx,
+// verify-auth-password-policy.ts). They mark a secret only in document or
+// data files (private-notes.md, db-password.txt), not in source code or
+// folder names.
+const WEAK_SECRET_WORDS = /(^|[-_. ])(private|passwords?|passwd|passphrases?|pwd)([-_. ]|$)/;
+const CODE_EXTENSIONS = new Set([
+  'ts', 'tsx', 'cts', 'mts', 'js', 'jsx', 'cjs', 'mjs', 'vue', 'py', 'pyi',
+  'css', 'scss', 'sass', 'less', 'html', 'htm',
+]);
+
+// The one secret-name check used for Read, Grep and Glob. Applied to every
+// part of a path, so files inside a folder called "secrets" are covered too.
+function isSecretName(name, opts = {}) {
+  const n = String(name).toLowerCase().replace(/[. ]+$/, '');
+  if (n === '.git') return true;
+  if (SECRET_NAME_PATTERNS.some((re) => re.test(n))) return true;
+  if (opts.isDir) return false;
+  const ext = /\.([^.]+)$/.exec(n);
+  if (ext && CODE_EXTENSIONS.has(ext[1])) return false;
+  return WEAK_SECRET_WORDS.test(n);
+}
 
 // Returns a reason string if the path is off limits, otherwise null.
 function secretReason(p, cwd) {
@@ -161,9 +189,8 @@ function secretReason(p, cwd) {
   const segs = n.split('/');
   const name = segs[segs.length - 1];
   if (segs.includes('.git')) return 'paths inside .git are off limits to advisors';
-  for (const re of SECRET_NAME_PATTERNS) {
-    if (re.test(name)) return `"${name}" looks like a secret or credential file`;
-  }
+  if (isSecretName(name)) return `"${name}" looks like a secret or credential file`;
+  if (segs.slice(1, -1).some((s) => isSecretName(s, { isDir: true }))) return 'that path is inside a folder with a secret-like name';
   for (const root of secretRoots()) {
     if (within(n, root)) return 'that folder holds credentials or app data and is off limits to advisors';
   }
@@ -194,6 +221,132 @@ function isDirectory(p, cwd) {
   }
 }
 
+// ---- folder scans for Grep and Glob ---------------------------------------
+//
+// A PreToolUse hook sees the request, not the results. So before a Grep or
+// Glob over a folder is allowed, the guard walks that folder itself and
+// refuses the call if any file the search could reach has a secret-like name
+// (or sits in a secret-like folder). The walk deliberately over-approximates
+// what the tool would return: it includes hidden and git-ignored files, it
+// matches only the last part of a glob against file names, and it gives up
+// (refuses) on any link or junction, unreadable folders or very large trees.
+
+let MAX_SCAN_ENTRIES = 30000;
+// Tests only: lower the cap so the over-cap refusal can be exercised.
+function _setMaxScanEntriesForTests(n) {
+  MAX_SCAN_ENTRIES = n;
+}
+
+// Regex for one glob segment (no slashes), case-insensitive, dotfiles included.
+function segmentRegex(seg) {
+  let out = '';
+  for (let i = 0; i < seg.length; i++) {
+    const c = seg[i];
+    if (c === '*') out += '.*';
+    else if (c === '?') out += '.';
+    else if (c === '{') {
+      const end = seg.indexOf('}', i);
+      if (end === -1) return null;
+      const alts = seg.slice(i + 1, end).split(',').map((a) => {
+        const r = segmentRegex(a);
+        return r === null ? null : r.source.slice(1, -1);
+      });
+      if (alts.includes(null)) return null;
+      out += `(?:${alts.join('|')})`;
+      i = end;
+    } else if (c === '[') {
+      const end = seg.indexOf(']', i);
+      if (end === -1) return null;
+      out += `[${seg.slice(i + 1, end).replace(/^!/, '^').replace(/\\/g, '\\\\')}]`;
+      i = end;
+    } else out += c.replace(/[.+^$()|\\]/g, '\\$&');
+  }
+  return new RegExp(`^${out}$`, 'i');
+}
+
+// A predicate over file names that is true for every name the pattern could
+// match (and possibly more). Anything it cannot parse matches everything.
+function nameMatcher(pattern) {
+  if (typeof pattern !== 'string' || pattern.trim() === '') return () => true;
+  const p = pattern.trim().replace(/\\/g, '/');
+  if (/\{[^}]*\//.test(p)) return () => true; // braces spanning folders
+  const last = p.split('/').pop();
+  if (last === '' || last.includes('**')) return () => true;
+  const re = segmentRegex(last);
+  return re ? (name) => re.test(name) : () => true;
+}
+
+const TYPE_EXTENSIONS = {
+  md: ['md', 'markdown', 'mdown', 'mdwn', 'mkd', 'mkdn', 'mdx'],
+  markdown: ['md', 'markdown', 'mdown', 'mdwn', 'mkd', 'mkdn', 'mdx'],
+  ts: ['ts', 'tsx', 'cts', 'mts'],
+  js: ['js', 'jsx', 'cjs', 'mjs', 'vue'],
+  sql: ['sql', 'psql'],
+  css: ['css', 'scss', 'sass', 'less'],
+  html: ['html', 'htm', 'xhtml', 'ejs'],
+  py: ['py', 'pyi', 'pyw'],
+  txt: ['txt'],
+};
+
+function typeMatcher(type) {
+  const exts = TYPE_EXTENSIONS[type.trim().toLowerCase()];
+  if (!exts) return () => true;
+  return (name) => {
+    const m = /\.([^.]+)$/.exec(name.toLowerCase());
+    return !!m && exts.includes(m[1]);
+  };
+}
+
+// Walk a folder; returns null if no reachable file is secret, else a reason.
+// The reason never names the file, so a refusal does not leak names either.
+function scanReason(root, cwd, matches) {
+  let start;
+  try {
+    start = normalise(root, cwd);
+  } catch (e) {
+    return `the folder could not be checked (${e.message})`;
+  }
+  const roots = secretRoots();
+  const claude = claudeAllowed();
+  const stack = [{ dir: start, secretParent: false }];
+  let seen = 0;
+  let hits = 0;
+  while (stack.length) {
+    const { dir, secretParent } = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch (e) {
+      return 'part of that folder could not be read to check it for secret files; search a narrower folder';
+    }
+    for (const ent of entries) {
+      if (++seen > MAX_SCAN_ENTRIES) {
+        return `that folder is too large to check for secret files (over ${MAX_SCAN_ENTRIES} entries); search a narrower folder`;
+      }
+      const full = `${dir}/${ent.name}`;
+      const secret = secretParent || isSecretName(ent.name, { isDir: ent.isDirectory() });
+      if (ent.isSymbolicLink()) {
+        // Links and junctions may point anywhere; what is behind them cannot
+        // be verified, so any link inside the searched folder is refused.
+        return 'that folder contains a link or junction that cannot be checked for secret files; search a narrower folder';
+      }
+      if (ent.isDirectory()) {
+        const n = full.toLowerCase();
+        if (roots.some((r) => within(n, r)) || (within(n, claude.root) && !claude.allowed.some((a) => within(n, a) || within(a, n)))) {
+          // A credential folder or protected part of ~/.claude inside the search.
+          return 'that folder contains a credential or protected ~/.claude folder; search a narrower folder';
+        }
+        stack.push({ dir: full, secretParent: secret });
+      } else if (secret && matches(ent.name)) {
+        hits++;
+      }
+    }
+  }
+  return hits > 0
+    ? `the search would reach ${hits} file(s) with secret-like names or in secret-like folders; search a narrower folder or pattern`
+    : null;
+}
+
 function globExtensions(glob) {
   const g = glob.trim();
   const brace = /\.\{([a-z0-9,]+)\}$/i.exec(g);
@@ -216,10 +369,16 @@ function checkAdvisorCall(toolName, ti, cwd) {
   if (toolName === 'Glob') {
     const r = secretReason(root, cwd);
     if (r) return r;
-    if (typeof ti.pattern === 'string' && /(^|[\\/])\.\.([\\/]|$)/.test(ti.pattern)) {
+    const pattern = typeof ti.pattern === 'string' ? ti.pattern : '';
+    if (/(^|[\\/])\.\.([\\/]|$)/.test(pattern)) {
       return 'Glob patterns may not climb out of the search folder with ..';
     }
-    return null;
+    if (/^([a-z]:|[\\/~%])/i.test(pattern.trim())) {
+      return 'Glob patterns must be relative; put the folder in path';
+    }
+    if (SECRET_WORDS.test(pattern)) return 'that Glob pattern targets secret-like files';
+    if (!isDirectory(root, cwd)) return null;
+    return scanReason(root, cwd, nameMatcher(pattern));
   }
   // Grep
   const r = secretReason(root, cwd);
@@ -231,7 +390,7 @@ function checkAdvisorCall(toolName, ti, cwd) {
   if (typeof ti.type === 'string' && ti.type.trim() !== '') {
     if (!SAFE_GREP_TYPES.has(ti.type.trim().toLowerCase())) return `Grep type "${ti.type}" is not on the advisor list`;
     if (typeof ti.glob === 'string' && SECRET_WORDS.test(ti.glob)) return 'that Grep glob targets secret-like files';
-    return null;
+    return scanReason(root, cwd, typeMatcher(ti.type));
   }
   if (typeof ti.glob === 'string' && ti.glob.trim() !== '') {
     if (SECRET_WORDS.test(ti.glob)) return 'that Grep glob targets secret-like files';
@@ -239,7 +398,7 @@ function checkAdvisorCall(toolName, ti, cwd) {
     if (!exts || !exts.every((e) => SAFE_EXTENSIONS.has(e))) {
       return 'Grep over a folder must be limited to text or code files, e.g. glob "**/*.md" or type "ts"';
     }
-    return null;
+    return scanReason(root, cwd, nameMatcher(ti.glob));
   }
   return 'Grep over a folder must be limited with glob (e.g. "**/*.md") or type (e.g. "ts")';
 }
@@ -316,4 +475,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { decide, isAdvisorType, isPluginAdvisorSpawn, secretReason, normalise };
+module.exports = { decide, isAdvisorType, isPluginAdvisorSpawn, isSecretName, nameMatcher, secretReason, normalise, _setMaxScanEntriesForTests };
