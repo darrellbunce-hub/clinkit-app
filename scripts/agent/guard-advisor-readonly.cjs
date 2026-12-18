@@ -1,0 +1,319 @@
+#!/usr/bin/env node
+// MoveLoop advisor read-only guard: a Claude Code PreToolUse hook.
+//
+// Keeps C-level advisor agents advisory-only. See docs/agents/advisor-guard.md.
+//
+// Three layers, so that no single piece of Claude Code metadata is a single
+// point of failure:
+//   1. Spawn gate (main session): refuses the Agent/Task tool when it would
+//      start a plugin advisor (subagent_type "c-level-agents:..."), whose tool
+//      list includes Write and Bash. Use the read-only moveloop-*-advisor
+//      agents instead.
+//   2. Agent-scoped hook: the moveloop-*-advisor agent files register this
+//      script with --advisor, so every call inside them is treated as an
+//      advisor call without relying on agent_type. (Their `tools:` list is
+//      already Read, Grep, Glob; Claude Code enforces that list itself.)
+//   3. Global check: any call whose agent_type names an advisor, or that comes
+//      from a subagent with no agent_type, is limited to Read/Grep/Glob.
+//
+// For advisor calls: only Read, Grep and Glob are allowed, and never on
+// secret or credential paths. Everything else is refused.
+//
+// Exit 0 = allow. Exit 2 + stderr = block. Any error = block (fail closed).
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+
+const READ_TOOLS = new Set(['Read', 'Grep', 'Glob']);
+const SPAWN_TOOLS = new Set(['Agent', 'Task']);
+
+// Grep over a directory must be narrowed to these file types, so that it
+// cannot sweep up .env, .json or key files whose names it never sees.
+const SAFE_EXTENSIONS = new Set([
+  'md', 'mdx', 'txt', 'ts', 'tsx', 'js', 'jsx', 'cjs', 'mjs', 'sql', 'css',
+  'scss', 'html', 'py', 'csv',
+]);
+const SAFE_GREP_TYPES = new Set([
+  'md', 'markdown', 'ts', 'js', 'sql', 'css', 'html', 'py', 'txt',
+]);
+
+const SECRET_WORDS = /(env|credential|secret|token|passw|\.pem|\.key|mcp|settings|private|id_rsa|id_ed25519|\.p12|\.pfx)/i;
+
+function isAdvisorType(agentType) {
+  if (typeof agentType !== 'string' || agentType.trim() === '') return false;
+  const t = agentType.trim().toLowerCase();
+  if (t.startsWith('c-level-agents:')) return true;
+  const name = t.includes(':') ? t.slice(t.lastIndexOf(':') + 1) : t;
+  return /^cs-[a-z0-9-]+$/.test(name) || /^moveloop-[a-z0-9-]+-advisor$/.test(name);
+}
+
+function isPluginAdvisorSpawn(toolName, toolInput) {
+  if (!SPAWN_TOOLS.has(toolName)) return false;
+  const st = toolInput && toolInput.subagent_type;
+  if (typeof st !== 'string') return false;
+  const t = st.trim().toLowerCase();
+  return t.startsWith('c-level-agents:') || /^cs-[a-z0-9-]+$/.test(t);
+}
+
+// ---- paths ---------------------------------------------------------------
+
+function env(name, fallback) {
+  const v = process.env[name];
+  return typeof v === 'string' && v.trim() !== '' ? v : fallback;
+}
+
+function normalise(p, cwd) {
+  let s = String(p).trim();
+  if (s === '') throw new Error('empty path');
+  if (/[\x00-\x1f]/.test(s)) throw new Error('control character in path');
+  // NTFS alternate data streams (file:stream, file::$DATA) and device paths:
+  // a colon anywhere after the drive letter is refused.
+  if (s.slice(2).includes(':') || /^\\\\[?.]\\/.test(s)) throw new Error('unsupported path form');
+  // Git Bash style /c/Users/... -> c:/Users/...
+  const gitBash = /^\/([a-zA-Z])(\/|$)/.exec(s);
+  if (gitBash) s = `${gitBash[1]}:/${s.slice(3)}`;
+  if (s === '~' || s.startsWith('~/') || s.startsWith('~\\')) s = path.join(os.homedir(), s.slice(1));
+  s = s.replace(/%([a-z_]+)%/gi, (m, v) => env(v.toUpperCase(), m));
+  const base = typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd();
+  let abs = path.resolve(base, s);
+  try {
+    abs = fs.realpathSync.native(abs);
+  } catch {
+    /* a path that does not exist yet is checked as written */
+  }
+  // Windows ignores trailing dots and spaces in names: ".env." opens ".env".
+  return abs
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg, i) => (i === 0 ? seg : seg.replace(/[. ]+$/, '')))
+    .join('/')
+    .toLowerCase();
+}
+
+function norm(p) {
+  return path.resolve(p).replace(/\\/g, '/').toLowerCase();
+}
+
+function secretRoots() {
+  const home = os.homedir();
+  const local = env('LOCALAPPDATA', path.join(home, 'AppData', 'Local'));
+  const roaming = env('APPDATA', path.join(home, 'AppData', 'Roaming'));
+  return [
+    path.join(local, 'MoveLoop'),
+    path.join(home, '.ssh'),
+    path.join(home, '.aws'),
+    path.join(home, '.azure'),
+    path.join(home, '.gnupg'),
+    path.join(home, '.docker'),
+    path.join(home, '.kube'),
+    path.join(home, '.config', 'gh'),
+    path.join(roaming, 'GitHub CLI'),
+    path.join(local, 'Claude-Data'),
+    path.join(roaming, 'Claude'),
+  ].map(norm);
+}
+
+// Inside ~/.claude only these are readable by advisors.
+function claudeAllowed() {
+  const c = path.join(os.homedir(), '.claude');
+  return {
+    root: norm(c),
+    allowed: [
+      path.join(c, 'company-context.md'),
+      path.join(c, 'plugins', 'cache'),
+      path.join(c, 'decisions'),
+      path.join(c, 'briefs'),
+      path.join(c, 'boardroom'),
+    ].map(norm),
+  };
+}
+
+function within(p, root) {
+  return p === root || p.startsWith(root.endsWith('/') ? root : `${root}/`);
+}
+
+const SECRET_NAME_PATTERNS = [
+  /^\.env(\..*)?$/, // .env, .env.local, .env.example ...
+  /^.*\.env$/, // production.env
+  /\.credentials?$/, // database-readonly.credential
+  /^\.?credentials?(\..*)?$/, // credentials.json, .credentials.json
+  /\.(pem|key|p12|pfx|keystore|jks|kdbx|ppk|asc|gpg)$/,
+  /^id_(rsa|dsa|ecdsa|ed25519)(\..*)?$/,
+  /^\.(npmrc|netrc|pgpass|git-credentials|pypirc)$/,
+  /^\.mcp\.json$/,
+  /^settings(\.local)?\.json$/,
+  /^secrets?(\..*)?$/,
+  /\.secrets?(\..*)?$/,
+  /^service[-_]?account.*\.json$/,
+  /^hosts\.yml$/, // gh CLI token store
+];
+
+// Returns a reason string if the path is off limits, otherwise null.
+function secretReason(p, cwd) {
+  let n;
+  try {
+    n = normalise(p, cwd);
+  } catch (e) {
+    return `path could not be checked (${e.message})`;
+  }
+  const segs = n.split('/');
+  const name = segs[segs.length - 1];
+  if (segs.includes('.git')) return 'paths inside .git are off limits to advisors';
+  for (const re of SECRET_NAME_PATTERNS) {
+    if (re.test(name)) return `"${name}" looks like a secret or credential file`;
+  }
+  for (const root of secretRoots()) {
+    if (within(n, root)) return 'that folder holds credentials or app data and is off limits to advisors';
+  }
+  const c = claudeAllowed();
+  if (within(n, c.root) && !c.allowed.some((a) => within(n, a))) {
+    return 'only company-context.md, decisions, briefs, boardroom and the plugin cache are readable inside ~/.claude';
+  }
+  return null;
+}
+
+// A directory search root may not contain a credential folder either.
+function rootContainsSecretFolder(p, cwd) {
+  let n;
+  try {
+    n = normalise(p, cwd);
+  } catch {
+    return true;
+  }
+  const roots = secretRoots().concat([claudeAllowed().root]);
+  return roots.some((r) => within(r, n) && r !== n);
+}
+
+function isDirectory(p, cwd) {
+  try {
+    return fs.statSync(normalise(p, cwd)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function globExtensions(glob) {
+  const g = glob.trim();
+  const brace = /\.\{([a-z0-9,]+)\}$/i.exec(g);
+  if (brace) return brace[1].toLowerCase().split(',');
+  const one = /\.([a-z0-9]+)$/i.exec(g);
+  return one ? [one[1].toLowerCase()] : null;
+}
+
+// ---- decision ------------------------------------------------------------
+
+function checkAdvisorCall(toolName, ti, cwd) {
+  if (!READ_TOOLS.has(toolName)) {
+    return `advisor agents are advisory-only and may use Read, Grep and Glob, not ${toolName}`;
+  }
+  if (toolName === 'Read') {
+    if (typeof ti.file_path !== 'string' || ti.file_path.trim() === '') return 'Read needs a file_path';
+    return secretReason(ti.file_path, cwd);
+  }
+  const root = typeof ti.path === 'string' && ti.path.trim() !== '' ? ti.path : cwd || process.cwd();
+  if (toolName === 'Glob') {
+    const r = secretReason(root, cwd);
+    if (r) return r;
+    if (typeof ti.pattern === 'string' && /(^|[\\/])\.\.([\\/]|$)/.test(ti.pattern)) {
+      return 'Glob patterns may not climb out of the search folder with ..';
+    }
+    return null;
+  }
+  // Grep
+  const r = secretReason(root, cwd);
+  if (r) return r;
+  if (!isDirectory(root, cwd)) return null; // a single, non-secret file
+  if (rootContainsSecretFolder(root, cwd)) {
+    return 'Grep may not search a folder that contains a credential or ~/.claude folder; search a narrower folder';
+  }
+  if (typeof ti.type === 'string' && ti.type.trim() !== '') {
+    if (!SAFE_GREP_TYPES.has(ti.type.trim().toLowerCase())) return `Grep type "${ti.type}" is not on the advisor list`;
+    if (typeof ti.glob === 'string' && SECRET_WORDS.test(ti.glob)) return 'that Grep glob targets secret-like files';
+    return null;
+  }
+  if (typeof ti.glob === 'string' && ti.glob.trim() !== '') {
+    if (SECRET_WORDS.test(ti.glob)) return 'that Grep glob targets secret-like files';
+    const exts = globExtensions(ti.glob);
+    if (!exts || !exts.every((e) => SAFE_EXTENSIONS.has(e))) {
+      return 'Grep over a folder must be limited to text or code files, e.g. glob "**/*.md" or type "ts"';
+    }
+    return null;
+  }
+  return 'Grep over a folder must be limited with glob (e.g. "**/*.md") or type (e.g. "ts")';
+}
+
+// Returns { block: false } or { block: true, reason }.
+function decide(payload, opts = {}) {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    return { block: true, reason: 'the hook payload was not a JSON object' };
+  }
+  const toolName = payload.tool_name;
+  if (typeof toolName !== 'string' || toolName.trim() === '') {
+    return { block: true, reason: 'the hook payload had no tool_name' };
+  }
+  const ti = payload.tool_input;
+  if (ti !== undefined && (ti === null || typeof ti !== 'object' || Array.isArray(ti))) {
+    return { block: true, reason: 'tool_input was not an object' };
+  }
+  const input = ti || {};
+  const cwd = payload.cwd;
+
+  const hasAgentId = typeof payload.agent_id === 'string' && payload.agent_id.trim() !== '';
+  const hasAgentType = typeof payload.agent_type === 'string' && payload.agent_type.trim() !== '';
+  const advisor = opts.advisor === true || isAdvisorType(payload.agent_type);
+  // A subagent that Claude Code identifies by id but not by type cannot be
+  // shown not to be an advisor, so it gets advisor limits (fail closed).
+  const unidentified = !advisor && hasAgentId && !hasAgentType;
+
+  if (!advisor && !unidentified) {
+    if (isPluginAdvisorSpawn(toolName, input)) {
+      return {
+        block: true,
+        reason: `plugin advisor "${input.subagent_type}" has Write and Bash; use the read-only moveloop-*-advisor agents (e.g. moveloop-cfo-advisor)`,
+      };
+    }
+    return { block: false };
+  }
+
+  const r = checkAdvisorCall(toolName, input, cwd);
+  if (!r) return { block: false };
+  return {
+    block: true,
+    reason: unidentified ? `${r} (this subagent did not report agent_type, so advisor limits apply)` : r,
+  };
+}
+
+function main() {
+  const opts = { advisor: process.argv.includes('--advisor') };
+  let raw = '';
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (c) => (raw += c));
+  process.stdin.on('end', () => {
+    let result;
+    try {
+      result = decide(JSON.parse(raw), opts);
+    } catch (e) {
+      result = { block: true, reason: `the advisor guard could not read the tool call (${e.message})` };
+    }
+    if (result.block) {
+      process.stderr.write(
+        `Blocked by the MoveLoop advisor guard: ${result.reason}. See docs/agents/advisor-guard.md.\n`,
+      );
+      process.exit(2);
+    }
+    process.exit(0);
+  });
+}
+
+if (require.main === module) {
+  try {
+    main();
+  } catch (e) {
+    process.stderr.write(`Blocked by the MoveLoop advisor guard: internal error (${e.message}).\n`);
+    process.exit(2);
+  }
+}
+
+module.exports = { decide, isAdvisorType, isPluginAdvisorSpawn, secretReason, normalise };

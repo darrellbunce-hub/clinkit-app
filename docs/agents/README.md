@@ -20,6 +20,7 @@ above define them explicitly.
 |---|---|
 | [`issue-tracker.md`](./issue-tracker.md) | Linear team `MOV`, founder approval for Linear writes and the standing L1/L2 progress permission, review handoff, scheduled check, label preservation, autonomy labels |
 | [`safety-hooks.md`](./safety-hooks.md) | The local hook that blocks destructive Git commands and PR merges |
+| [`advisor-guard.md`](./advisor-guard.md) | The read-only guard and read-only agents that keep C-level advisors advisory-only |
 | [`triage-labels.md`](./triage-labels.md) | The triage label vocabulary, kept separate from autonomy labels |
 | [`domain.md`](./domain.md) | Glossary, ADRs, terminology register and founder decisions |
 | [`claude-chatgpt-workflow.md`](./claude-chatgpt-workflow.md) | End-to-end ticket intake, dispatch via issue #7, Claude completion report, PR-ready notification (and its security boundary) and manual independent review |

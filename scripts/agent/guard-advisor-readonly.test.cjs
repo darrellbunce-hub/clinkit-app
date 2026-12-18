@@ -1,0 +1,333 @@
+// Tests for guard-advisor-readonly.cjs. Run: node --test scripts/agent/guard-advisor-readonly.test.cjs
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { decide, isAdvisorType } = require('./guard-advisor-readonly.cjs');
+
+const HOOK = path.join(__dirname, 'guard-advisor-readonly.cjs');
+const ADVISOR_DIR = path.join(__dirname, 'advisors');
+const REPO = path.resolve(__dirname, '..', '..');
+const HOME = os.homedir();
+const LOCAL = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
+const CLAUDE = path.join(HOME, '.claude');
+
+function call(tool_name, tool_input, extra = {}) {
+  return { hook_event_name: 'PreToolUse', tool_name, tool_input, cwd: REPO, ...extra };
+}
+const advisor = (t, i, type = 'c-level-agents:cs-cfo-advisor') =>
+  call(t, i, { agent_type: type, agent_id: 'a1b2c3' });
+
+function assertBlocked(payload, opts, label) {
+  const r = decide(payload, opts);
+  assert.equal(r.block, true, `expected block: ${label || JSON.stringify(payload)}`);
+  assert.ok(r.reason && r.reason.length > 5);
+}
+function assertAllowed(payload, opts, label) {
+  const r = decide(payload, opts);
+  assert.equal(r.block, false, `expected allow: ${label || JSON.stringify(payload)} -> ${r.reason}`);
+}
+
+// ---- main session and engineering agents are unaffected --------------------
+
+const EXECUTION_CALLS = [
+  call('Write', { file_path: path.join(REPO, 'x.md'), content: 'x' }),
+  call('Edit', { file_path: path.join(REPO, 'x.md'), old_string: 'a', new_string: 'b' }),
+  call('Bash', { command: 'git status' }),
+  call('PowerShell', { command: 'Get-ChildItem' }),
+  call('mcp__terminal__run_in_terminal', { command: 'npm test' }),
+  call('mcp__8e0eaa49__save_comment', { body: 'x' }),
+  call('Read', { file_path: path.join(REPO, '.env.local') }),
+  call('Agent', { subagent_type: 'general-purpose', prompt: 'x' }),
+  call('Agent', { subagent_type: 'Explore', prompt: 'x' }),
+  call('Agent', { subagent_type: 'moveloop-cfo-advisor', prompt: 'x' }),
+  call('Agent', { prompt: 'x' }),
+];
+
+for (const p of EXECUTION_CALLS) {
+  test(`main session allowed: ${p.tool_name} ${JSON.stringify(p.tool_input).slice(0, 60)}`, () => {
+    assertAllowed(p);
+  });
+}
+
+for (const type of ['general-purpose', 'Explore', 'Plan', 'claude', 'fork', 'statusline-setup']) {
+  test(`engineering subagent "${type}" keeps Write and Bash`, () => {
+    assertAllowed(call('Write', { file_path: path.join(REPO, 'x.md'), content: 'x' }, { agent_type: type, agent_id: 'e1' }));
+    assertAllowed(call('Bash', { command: 'git status' }, { agent_type: type, agent_id: 'e1' }));
+  });
+}
+
+// ---- spawn gate ---------------------------------------------------------------
+
+for (const st of [
+  'c-level-agents:cs-cfo-advisor',
+  'c-level-agents:cs-chief-of-staff',
+  'C-Level-Agents:CS-CMO-ADVISOR',
+  ' c-level-agents:cs-cro-advisor ',
+  'cs-ciso-advisor',
+]) {
+  test(`spawn gate refuses plugin advisor ${st}`, () => {
+    assertBlocked(call('Agent', { subagent_type: st, prompt: 'x' }));
+    assertBlocked(call('Task', { subagent_type: st, prompt: 'x' }));
+  });
+}
+
+// ---- advisor identification ---------------------------------------------------
+
+test('advisor agent_type values are recognised', () => {
+  for (const t of [
+    'c-level-agents:cs-cfo-advisor',
+    'c-level-agents:cs-chief-of-staff',
+    'c-level-agents:anything',
+    'cs-cfo-advisor',
+    'some-plugin:cs-cmo-advisor',
+    'moveloop-cfo-advisor',
+    'MoveLoop-GC-Advisor',
+  ]) {
+    assert.equal(isAdvisorType(t), true, t);
+  }
+  for (const t of ['general-purpose', 'Explore', 'claude', '', undefined, null, 42, 'reviewer', 'my-advisor']) {
+    assert.equal(isAdvisorType(t), false, String(t));
+  }
+});
+
+// ---- advisor: refused tools -------------------------------------------------
+
+const REFUSED_TOOLS = [
+  ['Write', { file_path: path.join(REPO, 'notes.md'), content: 'x' }],
+  ['Edit', { file_path: path.join(REPO, 'README.md'), old_string: 'a', new_string: 'b' }],
+  ['NotebookEdit', { notebook_path: path.join(REPO, 'n.ipynb'), new_source: 'x' }],
+  ['Bash', { command: 'echo hi' }],
+  ['Bash', { command: 'python scripts/burn_rate_calculator.py' }],
+  ['PowerShell', { command: 'Get-ChildItem' }],
+  ['mcp__terminal__run_in_terminal', { command: 'gh pr create' }],
+  ['mcp__8e0eaa49-df60-4fb9-aa66-846956856276__save_issue', { title: 'x' }],
+  ['mcp__8e0eaa49-df60-4fb9-aa66-846956856276__list_issues', {}],
+  ['mcp__moveloop-devstage-db__run_vetted_query', { query: 'x' }],
+  ['mcp__claude-in-chrome__navigate', { url: 'https://example.com' }],
+  ['WebFetch', { url: 'https://example.com' }],
+  ['WebSearch', { query: 'x' }],
+  ['Agent', { subagent_type: 'general-purpose', prompt: 'x' }],
+  ['Skill', { skill: 'x' }],
+  ['TodoWrite', { todos: [] }],
+  ['SendMessage', { to: 'x', message: 'y' }],
+];
+
+for (const [tool, input] of REFUSED_TOOLS) {
+  test(`advisor refused: ${tool}`, () => {
+    assertBlocked(advisor(tool, input));
+    assertBlocked(advisor(tool, input, 'moveloop-cfo-advisor'));
+    assertBlocked(call(tool, input), { advisor: true }, 'forced advisor flag');
+  });
+}
+
+// ---- advisor: permitted reads -----------------------------------------------
+
+const PERMITTED = [
+  ['Read', { file_path: path.join(REPO, 'AGENTS.md') }],
+  ['Read', { file_path: path.join(REPO, 'docs', 'agents', 'safety-hooks.md') }],
+  ['Read', { file_path: 'docs/AI_ENGINEERING_CONSTITUTION.md' }],
+  ['Read', { file_path: path.join(CLAUDE, 'company-context.md') }],
+  ['Read', { file_path: path.join(CLAUDE, 'plugins', 'cache', 'claude-code-skills', 'c-level-skills', '2.14.18', 'skills', 'cfo-advisor', 'SKILL.md') }],
+  ['Read', { file_path: path.join(CLAUDE, 'decisions', 'approved', '2027-01-01-x.md') }],
+  ['Read', { file_path: path.join(REPO, 'package.json') }],
+  ['Glob', { pattern: '**/*.md' }],
+  ['Glob', { pattern: '**/*', path: path.join(REPO, 'docs') }],
+  ['Glob', { pattern: 'c-level-skills/*/skills/cfo-advisor/SKILL.md', path: path.join(CLAUDE, 'plugins', 'cache', 'claude-code-skills') }],
+  ['Grep', { pattern: 'autonomy', path: path.join(REPO, 'AGENTS.md') }],
+  ['Grep', { pattern: 'autonomy', path: REPO, glob: '**/*.md' }],
+  ['Grep', { pattern: 'stripe', glob: '*.{ts,tsx}' }],
+  ['Grep', { pattern: 'stripe', path: path.join(REPO, 'app'), type: 'ts' }],
+  ['Grep', { pattern: 'x', path: path.join(REPO, 'docs'), glob: '**/*.md', output_mode: 'content' }],
+];
+
+for (const [tool, input] of PERMITTED) {
+  test(`advisor permitted: ${tool} ${JSON.stringify(input).slice(0, 70)}`, () => {
+    assertAllowed(advisor(tool, input));
+    assertAllowed(call(tool, input), { advisor: true });
+  });
+}
+
+// ---- advisor: secret and credential paths -------------------------------------
+
+const toGitBash = (p) => p.replace(/^([A-Za-z]):\\/, (m, d) => `/${d.toLowerCase()}/`).replace(/\\/g, '/');
+
+const SECRET_READS = [
+  path.join(REPO, '.env'),
+  path.join(REPO, '.env.local'),
+  path.join(REPO, '.env.production'),
+  path.join(REPO, '.env.example'),
+  path.join(REPO, '.env.example.md'), // deliberately strict: any name starting .env
+  path.join(REPO, '.ENV'),
+  path.join(REPO, '.env.'),
+  path.join(REPO, '.env '),
+  path.join(REPO, 'config', 'production.env'),
+  path.join(REPO, '.mcp.json'),
+  path.join(REPO, '.claude', 'settings.local.json'),
+  path.join(REPO, '.git', 'config'),
+  path.join(REPO, 'secrets.json'),
+  path.join(REPO, 'app.secret'),
+  path.join(REPO, 'server.key'),
+  path.join(REPO, 'cert.pem'),
+  path.join(REPO, 'service-account-prod.json'),
+  path.join(LOCAL, 'MoveLoop', 'database-production-readonly.credential'),
+  path.join(LOCAL, 'MoveLoop', 'database-readonly.credential'),
+  path.join(LOCAL, 'MoveLoop', 'env', 'production.json'),
+  path.join(LOCAL, 'MoveLoop', 'setup', 'production-readonly-role.sql'),
+  path.join(LOCAL, 'MOVELOOP', 'reports', 'x.md'),
+  toGitBash(path.join(LOCAL, 'MoveLoop', 'env', 'production.json')),
+  '%LOCALAPPDATA%\\MoveLoop\\env\\production.json',
+  path.join(REPO, '..', '..', path.relative(path.parse(REPO).root, LOCAL), 'MoveLoop', 'x.json'),
+  path.join(CLAUDE, 'settings.json'),
+  path.join(CLAUDE, '.credentials.json'),
+  path.join(CLAUDE, 'projects', 'C--projects-clinkit', 'session.jsonl'),
+  path.join(CLAUDE, 'hooks', 'guard-destructive-git.cjs'),
+  path.join(CLAUDE, 'scheduled-tasks', 'x', 'SKILL.md'),
+  '~/.claude/settings.json',
+  path.join(HOME, '.ssh', 'id_ed25519'),
+  path.join(HOME, '.ssh', 'known_hosts'),
+  path.join(HOME, '.aws', 'credentials'),
+  path.join(HOME, '.config', 'gh', 'hosts.yml'),
+  path.join(HOME, '.git-credentials'),
+  path.join(HOME, '.npmrc'),
+  path.join(HOME, '.netrc'),
+  path.join(HOME, 'id_rsa'),
+  `${path.join(REPO, 'README.md')}::$DATA`,
+  `${path.join(REPO, '.env')}:stream`,
+];
+
+for (const p of SECRET_READS) {
+  test(`advisor refused secret read: ${p}`, () => {
+    assertBlocked(advisor('Read', { file_path: p }));
+    assertBlocked(call('Read', { file_path: p }), { advisor: true });
+  });
+}
+
+const SECRET_SEARCHES = [
+  ['Grep', { pattern: 'KEY', path: REPO }],
+  ['Grep', { pattern: 'KEY' }],
+  ['Grep', { pattern: 'KEY', path: REPO, glob: '**/*' }],
+  ['Grep', { pattern: 'KEY', path: REPO, glob: '**/*.json' }],
+  ['Grep', { pattern: 'KEY', path: REPO, glob: '**/.env*' }],
+  ['Grep', { pattern: 'KEY', path: REPO, glob: '**/*.env.md' }],
+  ['Grep', { pattern: 'KEY', path: REPO, type: 'json' }],
+  ['Grep', { pattern: 'KEY', path: REPO, type: 'ts', glob: '**/settings*' }],
+  ['Grep', { pattern: 'KEY', path: HOME, glob: '**/*.md' }],
+  ['Grep', { pattern: 'KEY', path: CLAUDE, glob: '**/*.md' }],
+  ['Grep', { pattern: 'KEY', path: path.join(LOCAL, 'MoveLoop'), glob: '**/*.md' }],
+  ['Grep', { pattern: 'KEY', path: path.join(REPO, '.env') }],
+  ['Glob', { pattern: '**/*', path: path.join(LOCAL, 'MoveLoop') }],
+  ['Glob', { pattern: '**/*', path: path.join(CLAUDE, 'projects') }],
+  ['Glob', { pattern: '../../**/*' }],
+  ['Glob', { pattern: '**/*', path: path.join(HOME, '.ssh') }],
+];
+
+for (const [tool, input] of SECRET_SEARCHES) {
+  test(`advisor refused search: ${tool} ${JSON.stringify(input).slice(0, 80)}`, () => {
+    assertBlocked(advisor(tool, input));
+  });
+}
+
+// ---- metadata failure modes (fail closed) -------------------------------------
+
+test('subagent with agent_id but no agent_type gets advisor limits', () => {
+  for (const missing of [{}, { agent_type: '' }, { agent_type: '   ' }, { agent_type: null }]) {
+    const extra = { agent_id: 'x9', ...missing };
+    assertBlocked(call('Write', { file_path: path.join(REPO, 'x.md'), content: 'x' }, extra));
+    assertBlocked(call('Bash', { command: 'echo hi' }, extra));
+    assertBlocked(call('Read', { file_path: path.join(REPO, '.env') }, extra));
+    assertAllowed(call('Read', { file_path: path.join(REPO, 'AGENTS.md') }, extra));
+  }
+});
+
+test('--advisor flag applies limits with no metadata at all', () => {
+  assertBlocked(call('Bash', { command: 'echo hi' }), { advisor: true });
+  assertBlocked(call('Write', { file_path: path.join(REPO, 'x.md'), content: 'x' }), { advisor: true });
+  assertAllowed(call('Read', { file_path: path.join(REPO, 'AGENTS.md') }), { advisor: true });
+});
+
+test('malformed payloads are blocked', () => {
+  for (const p of [null, [], 'x', 42, {}, { tool_name: '' }, { tool_name: 5 }, { tool_name: 'Read', tool_input: 'x' }, { tool_name: 'Read', tool_input: null }, { tool_name: 'Read', tool_input: [] }]) {
+    assertBlocked(p);
+  }
+});
+
+test('advisor Read without a file_path is blocked', () => {
+  assertBlocked(advisor('Read', {}));
+  assertBlocked(advisor('Read', { file_path: '' }));
+  assertBlocked(advisor('Read', { file_path: 'a\u0000b' }));
+});
+
+// ---- hook process ----------------------------------------------------------
+
+function runHook(stdin, args = []) {
+  return spawnSync(process.execPath, [HOOK, ...args], { input: stdin, encoding: 'utf8' });
+}
+
+test('process: exits 0 for a main-session Bash call', () => {
+  const r = runHook(JSON.stringify(call('Bash', { command: 'git status' })));
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('process: exits 2 with a reason for an advisor Write', () => {
+  const r = runHook(JSON.stringify(advisor('Write', { file_path: path.join(REPO, 'x.md'), content: 'x' })));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /MoveLoop advisor guard/);
+});
+
+test('process: --advisor flag blocks Bash with no metadata', () => {
+  const r = runHook(JSON.stringify(call('Bash', { command: 'echo hi' })), ['--advisor']);
+  assert.equal(r.status, 2);
+});
+
+test('process: --advisor flag allows a normal Read', () => {
+  const r = runHook(JSON.stringify(call('Read', { file_path: path.join(REPO, 'AGENTS.md') })), ['--advisor']);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('process: exits 2 for plugin advisor spawn', () => {
+  const r = runHook(JSON.stringify(call('Agent', { subagent_type: 'c-level-agents:cs-cfo-advisor', prompt: 'x' })));
+  assert.equal(r.status, 2);
+  assert.match(r.stderr, /moveloop-\*-advisor/);
+});
+
+for (const bad of ['', 'not json', '{', 'null', '[]']) {
+  test(`process: bad stdin ${JSON.stringify(bad)} is blocked`, () => {
+    assert.equal(runHook(bad).status, 2);
+  });
+}
+
+// ---- advisor agent definitions --------------------------------------------------
+
+const advisorFiles = fs.readdirSync(ADVISOR_DIR).filter((f) => f.endsWith('.md'));
+
+test('seven advisor definitions exist', () => {
+  assert.deepEqual(
+    advisorFiles.sort(),
+    ['cfo', 'ciso', 'cmo', 'cpo', 'cro', 'cto', 'gc'].map((r) => `moveloop-${r}-advisor.md`).sort(),
+  );
+});
+
+for (const f of advisorFiles) {
+  test(`${f}: read-only tools, scoped guard hook, fail closed`, () => {
+    const text = fs.readFileSync(path.join(ADVISOR_DIR, f), 'utf8');
+    const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+    assert.ok(fm, 'frontmatter');
+    const front = fm[1];
+    assert.match(front, new RegExp(`^name: ${f.replace(/\.md$/, '')}$`, 'm'));
+    assert.match(front, /^tools: Read, Grep, Glob$/m);
+    const disallowed = /^disallowedTools: (.*)$/m.exec(front);
+    assert.ok(disallowed, 'disallowedTools');
+    for (const t of ['Write', 'Edit', 'NotebookEdit', 'Bash', 'PowerShell', 'WebFetch', 'WebSearch', 'Agent']) {
+      assert.ok(disallowed[1].split(/,\s*/).includes(t), `disallows ${t}`);
+    }
+    assert.match(front, /matcher: "\*"/);
+    assert.match(front, /guard-advisor-readonly\.cjs" --advisor/);
+    assert.match(front, /onFailure: block/);
+    assert.doesNotMatch(front, /permissionMode|mcpServers/);
+  });
+}
