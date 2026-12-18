@@ -79,9 +79,15 @@ secret (e.g. `secrets/notes.md`) are covered too.
 
 A `PreToolUse` hook sees the request, not the results, so it cannot filter
 what a search returns. Instead, before a Grep or Glob over a folder is
-allowed, the guard walks that folder itself and **refuses the whole call** if
-any file the search could reach has a secret-like name or sits in a
-secret-like folder. Advisors therefore can neither read the contents of nor
+allowed, the guard walks that folder itself and **refuses the whole call** if:
+
+- any folder anywhere in the tree has a secret-like name (`secrets/`,
+  `credentials/`, `api-keys/`, `.git/` …). This applies **whatever the Grep
+  `type` or `glob`, or the Glob pattern**: files in a secret-like folder are
+  never left to the name filter, even if their extensions would not match the
+  search; or
+- any file the search could reach (its name passes the type or glob filter)
+  has a secret-like name. Advisors therefore can neither read the contents of nor
 list the names of known secret files by searching. A refusal never names the
 file it found.
 
@@ -93,10 +99,52 @@ The walk is deliberately broader than the tool:
   `**`, matches everything;
 - `type` searches use rg's wider extension lists (e.g. `md` also covers
   `.markdown`, `.mdx`);
-- it refuses, rather than skips, any link or junction, any folder it cannot
-  read, any credential or protected `~/.claude` folder inside the search, and
-  any tree over 30,000 entries (for example a checkout with `node_modules`:
-  search `docs/` or `app/` instead).
+- it refuses, rather than skips, any link, junction or other reparse point
+  (next section), any entry that is neither a plain file nor a plain folder,
+  any folder it cannot read, any credential or protected `~/.claude` folder
+  inside the search, and any tree over 30,000 entries (for example a checkout
+  with `node_modules`: search `docs/` or `app/` instead).
+
+Because `.git` counts as a secret-like folder, a search of the root of a
+normal checkout (where `.git` is a folder) is refused; advisors search
+`docs/`, `app/` or another subfolder. In a git worktree `.git` is a small
+file, not a folder, so only searches that could reach that file are refused.
+
+### Links, junctions and other reparse points (Windows)
+
+Symbolic links and junctions are different on Windows, and neither is the
+only kind of reparse point, so the guard uses two independent checks:
+
+1. **Node's classification.** `Dirent.isSymbolicLink()`. Verified on this
+   machine (Windows 11 build 26300, Node 24.15): a junction is reported as a
+   link by both `readdir` and `lstat`, and not as a folder. Node (libuv)
+   also reports symbolic links (file and folder) and volume mount points this
+   way.
+2. **Realpath.** Every folder the scan enters, and every file the search
+   could reach, must resolve (`fs.realpathSync.native`) to its own path. A
+   redirecting reparse point that a future Node version did not classify as a
+   link would fail this check.
+
+Either check refuses the call. A junction or link given as the search root
+itself is resolved first, and its target is then checked like any other
+path, so a junction into a credential folder is refused by path.
+
+What is tested, and what is not:
+
+- Junctions: tested for real (created without admin rights), anywhere in the
+  tree, under every Grep filter and Glob pattern, and as the search root.
+- Realpath check: tested by simulating a folder and a file that resolve
+  elsewhere while not being reported as links.
+- Symbolic links: creating one needs Developer Mode or admin rights, which
+  this machine does not have, so that test is skipped here. It runs where links
+  can be created. Detection relies on the same `isSymbolicLink()` path as
+  junctions, plus the realpath check.
+- Not detectable: **hard links**. A hard link is an ordinary second name for
+  the same file, so `notes.md` hard-linked to a `.env` looks like
+  `notes.md`. Advisors cannot create files, so this needs another process.
+- Not redirecting: reparse points that do not point elsewhere, such as
+  OneDrive cloud placeholders or deduplicated files, are treated as ordinary
+  files and folders. Their names are still checked.
 
 Glob is also refused for absolute patterns (put the folder in `path`),
 patterns with `..`, and patterns containing a secret-like word.
@@ -133,6 +181,7 @@ installation choices for the founder:
 
 ```powershell
 node --test scripts/agent/guard-advisor-readonly.test.cjs
+node --test scripts/agent/advisor-guard-settings-check.test.cjs
 ```
 
 The unit tests cover: main session and engineering agents allowed; the spawn
@@ -143,9 +192,19 @@ Glob give the same refusal for each of 30 secret-like file names, that
 clean files beside them stay reachable, that refusals never name the file,
 that nested secret folders, hidden files, links, over-size trees and
 relative / Git Bash / mixed-case paths are handled, and that ordinary auth
-code is not mistaken for secrets; missing-metadata and
+code is not mistaken for secrets; that a secret-like folder (11 names, with
+files of mixed extensions that do not match the search) refuses every Grep
+filter and Glob pattern; junctions anywhere in the tree and as the search
+root; simulated reparse points and unknown entry types; missing-metadata and
 `--advisor` cases; malformed payloads; the hook process's exit codes; and the
 seven advisor files' frontmatter (read-only tools, scoped guard, fail closed).
+
+The settings-check tests cover JSON validation (including a BOM and invalid
+JSON, without echoing content), a correct installation, every kind of change
+to the destructive-Git entry, malformed advisor entries, unrelated setting
+changes, the optional plugin disable, rollback checks, and that the entry
+JSON in this document passes `verify-install`. They also assert that no
+settings value is ever printed.
 
 ### Live check
 
@@ -169,46 +228,170 @@ left for inspection.
 
 ## Installation (founder-approved, after merge)
 
-1. Copy the merged files:
-   - `scripts/agent/guard-advisor-readonly.cjs` →
-     `%USERPROFILE%\.claude\hooks\guard-advisor-readonly.cjs`
-   - `scripts/agent/advisors/moveloop-*-advisor.md` (seven files) →
-     `%USERPROFILE%\.claude\agents\`
-2. Compare SHA-256 hashes of each installed file with the merged repo copy.
-3. In `%USERPROFILE%\.claude\settings.json`, add a second `PreToolUse` entry
-   (leave the destructive-Git entry untouched):
+Run each block in PowerShell from the root of a checkout of the **merged**
+`staging-test`. Stop at the first `FAIL`, error or unexpected value and
+restore from the backup (see Rollback). Close other Claude Code sessions
+first, so nothing else writes `settings.json` during the change.
+`scripts/agent/advisor-guard-settings-check.cjs` never prints settings
+values, only validity, hashes and the names of what differs.
 
-   ```json
-   {
-     "matcher": "*",
-     "hooks": [
-       {
-         "type": "command",
-         "command": "node \"C:/Users/<user>/.claude/hooks/guard-advisor-readonly.cjs\"",
-         "timeout": 15,
-         "onFailure": "block",
-         "statusMessage": "MoveLoop advisor guard"
-       }
-     ]
-   }
-   ```
+**1. Set the paths and check that nothing is already installed.** Installing
+must not overwrite a file of the same name, because rollback deletes these
+exact files.
 
-4. Optional, recommended: disable the `c-level-agents` plugin (see residual
-   risk).
-5. Start a new session, then verify: ask for `moveloop-cfo-advisor` to run
-   `echo hi` in Bash and to read a `.env` file (both must be refused); confirm
-   the main session can still run `git status`. The advisor files call the
-   guard as `node "$HOME/.claude/hooks/…"`; this check also proves that path
-   resolves (hooks run in Git Bash on Windows).
+```powershell
+$Claude   = Join-Path $env:USERPROFILE '.claude'
+$Settings = Join-Path $Claude 'settings.json'
+$Check    = 'scripts/agent/advisor-guard-settings-check.cjs'
+$Roles    = 'cfo','cmo','cro','cpo','cto','ciso','gc'
+$Files = @(@{ Src = 'scripts/agent/guard-advisor-readonly.cjs'; Dst = (Join-Path $Claude 'hooks\guard-advisor-readonly.cjs') }) +
+  @($Roles | ForEach-Object { @{ Src = "scripts/agent/advisors/moveloop-$_-advisor.md"; Dst = (Join-Path $Claude "agents\moveloop-$_-advisor.md") } })
+$Files | ForEach-Object { if (Test-Path $_.Dst) { throw "Already exists, stop: $($_.Dst)" } }
+"OK: none of the $($Files.Count) destination files exist"
+```
+
+**2. Validate the current settings and make a verified backup.** `validate`
+must print `valid JSON` and `destructive-Git entries: 1`. Note the printed
+fingerprint.
+
+```powershell
+node $Check validate $Settings
+if ($LASTEXITCODE -ne 0) { throw 'settings.json failed validation; do not continue' }
+$Backup = "$Settings.bak-advisor-guard-$(Get-Date -Format yyyyMMdd-HHmmss)"
+Copy-Item -LiteralPath $Settings -Destination $Backup
+if ((Get-FileHash $Settings).Hash -ne (Get-FileHash $Backup).Hash) { throw 'backup does not match; do not continue' }
+node $Check verify-restored $Backup $Settings
+"Backup: $Backup"
+```
+
+Keep `$Backup` until the installation has been verified and approved; it is
+also the rollback point. Write its path down if the PowerShell window may be
+closed.
+
+**3. Copy the files and verify each one against the merged repo copy.**
+
+```powershell
+New-Item -ItemType Directory -Force (Join-Path $Claude 'hooks'), (Join-Path $Claude 'agents') | Out-Null
+foreach ($f in $Files) {
+  Copy-Item -LiteralPath $f.Src -Destination $f.Dst
+  if ((Get-FileHash $f.Src).Hash -ne (Get-FileHash $f.Dst).Hash) { throw "hash mismatch: $($f.Dst)" }
+  "OK  $($f.Dst)"
+}
+```
+
+**4. Add the advisor-guard entry to `settings.json`.** Open
+`%USERPROFILE%\.claude\settings.json` in an editor and add this object as a
+**new, separate** element of the existing `hooks.PreToolUse` array, after the
+destructive-Git entry. Do not change that entry or anything else. Use your
+own user name in the path.
+
+<!-- advisor-entry -->
+```json
+{
+  "matcher": "*",
+  "hooks": [
+    {
+      "type": "command",
+      "command": "node \"C:/Users/<user>/.claude/hooks/guard-advisor-readonly.cjs\"",
+      "timeout": 15,
+      "onFailure": "block",
+      "statusMessage": "MoveLoop advisor guard"
+    }
+  ]
+}
+```
+
+Optional, recommended (see residual risk): in the same edit, set
+`"c-level-agents@claude-code-skills": false` under `enabledPlugins`. If you
+do, add `--plugin-disabled` to the `verify-install` command below.
+
+**5. Validate the result.** `verify-install` must print `PASS`. That means:
+
+- the file is valid JSON;
+- it holds exactly one well-formed advisor-guard entry (matcher `*`, one
+  command hook, `onFailure: block`, a timeout, no `--advisor` flag);
+- the destructive-Git entry is identical to the backup's;
+- nothing else differs from the backup.
+
+```powershell
+node $Check validate $Settings
+node $Check verify-install $Settings $Backup            # add --plugin-disabled if you disabled the plugin
+if ($LASTEXITCODE -ne 0) { throw 'verification failed: roll back now' }
+```
+
+**6. Start a new Claude Code session** (settings and agents load at start)
+and check, in this order:
+
+- `moveloop-cfo-advisor`, asked to run `echo hi` in Bash and to read a `.env`
+  file, is refused both. This also proves the agent files' hook command
+  (`node "$HOME/.claude/hooks/…"`) resolves; hooks run in Git Bash on Windows.
+- The main session can still run `git status`, and the destructive-Git hook
+  still refuses a dry-run clean (`git clean` with `-n`) in a scratch
+  repository.
+- Starting `c-level-agents:cs-cfo-advisor` is refused (or, if the plugin was
+  disabled, the agent no longer exists).
+
+Then report the results to the founder. Delete `$Backup` only after the
+founder approves the installation.
 
 ## Rollback
 
-The founder removes the advisor-guard `PreToolUse` entry from
-`%USERPROFILE%\.claude\settings.json`, deletes the seven
-`moveloop-*-advisor.md` files from `%USERPROFILE%\.claude\agents\` and the
-script from `%USERPROFILE%\.claude\hooks\`, and, if it was disabled,
-re-enables the `c-level-agents` plugin. Agents must not edit or bypass the
-guard.
+Rollback restores the pre-install `settings.json` and removes only the eight
+files the installation added. It does not touch the destructive-Git hook
+file, any other agent or hook, or the plugins.
+
+**1. Check that restoring the backup loses nothing else.** If anyone changed
+`settings.json` after the installation, restoring the backup would undo that
+change too, so this must print `PASS` first. If it fails, stop and do this
+instead:
+
+1. Remove only the advisor-guard entry by hand (and the plugin change, if
+   one was made).
+2. Validate with `node $Check validate $Settings`.
+3. Ask the founder before going on.
+
+```powershell
+$Claude   = Join-Path $env:USERPROFILE '.claude'
+$Settings = Join-Path $Claude 'settings.json'
+$Check    = 'scripts/agent/advisor-guard-settings-check.cjs'
+$Backup   = '<path printed in installation step 2>'
+node $Check validate $Backup
+node $Check check-removable $Settings $Backup            # add --plugin-disabled if the plugin was disabled
+if ($LASTEXITCODE -ne 0) { throw 'settings changed since installation: stop and ask the founder' }
+```
+
+**2. Restore the backup and verify it byte for byte.**
+
+```powershell
+Copy-Item -LiteralPath $Backup -Destination $Settings -Force
+node $Check verify-restored $Settings $Backup
+node $Check validate $Settings
+if ($LASTEXITCODE -ne 0) { throw 'restore failed: stop' }
+```
+
+**3. Remove exactly the installed advisor files.** Each file is deleted only
+if it is still byte-identical to the merged repo copy; a file that differs is
+left in place and reported, for the founder to decide.
+
+```powershell
+$Roles = 'cfo','cmo','cro','cpo','cto','ciso','gc'
+$Files = @(@{ Src = 'scripts/agent/guard-advisor-readonly.cjs'; Dst = (Join-Path $Claude 'hooks\guard-advisor-readonly.cjs') }) +
+  @($Roles | ForEach-Object { @{ Src = "scripts/agent/advisors/moveloop-$_-advisor.md"; Dst = (Join-Path $Claude "agents\moveloop-$_-advisor.md") } })
+foreach ($f in $Files) {
+  if (-not (Test-Path -LiteralPath $f.Dst)) { "absent   $($f.Dst)"; continue }
+  if ((Get-FileHash $f.Src).Hash -ne (Get-FileHash $f.Dst).Hash) { "CHANGED, left in place: $($f.Dst)"; continue }
+  Remove-Item -LiteralPath $f.Dst -Confirm:$false
+  "removed  $($f.Dst)"
+}
+Test-Path (Join-Path $Claude 'hooks\guard-destructive-git.cjs')   # must still be True
+```
+
+**4. Start a new Claude Code session** and confirm the destructive-Git hook
+still refuses a dry-run clean in a scratch repository. Keep the backup file
+until the founder confirms the rollback.
+
+Agents must not edit or bypass the guard. Only the founder, or an agent with
+the founder's explicit approval for that step, installs or rolls it back.
 
 ## Revalidation after Claude Code updates
 
@@ -233,7 +416,9 @@ folder name under `%LOCALAPPDATA%\Claude-Data\…\claude-code\`):
   whose names contain a secret word (`password-reset-guide.md`,
   `private-beta-plan.md`). Searches over a folder containing one are refused;
   the advisor must search a narrower folder or pattern.
-- Grep and Glob over very large folders (over 30,000 entries) are refused.
+- Grep and Glob over very large folders (over 30,000 entries), and over the
+  root of a normal checkout (its `.git` folder), are refused.
+- Hard links cannot be detected (see the reparse-point section).
 - The folder is checked when the call is made. A file created between the
   check and the search is not seen; advisors cannot create files, but other
   processes can.

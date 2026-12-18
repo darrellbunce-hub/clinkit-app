@@ -336,7 +336,7 @@ for (const f of advisorFiles) {
 // PR #15 review: a directory Grep (e.g. type md) or a Glob could reach or list
 // files such as credentials.md that a direct Read refuses.
 
-const { isSecretName, _setMaxScanEntriesForTests } = require('./guard-advisor-readonly.cjs');
+const { isSecretName, _setMaxScanEntriesForTests, _setScanFsForTests } = require('./guard-advisor-readonly.cjs');
 
 const FIX = fs.mkdtempSync(path.join(os.tmpdir(), 'advisor-guard-fixture-'));
 function mk(rel, body = 'x') {
@@ -424,7 +424,9 @@ test('files inside a secret-named folder are refused everywhere', () => {
   assertBlocked(advisor('Glob', { pattern: '**/notes.md', path: dir }));
   assertBlocked(advisor('Glob', { pattern: '**/*', path: dir }));
   assertBlocked(advisor('Glob', { pattern: '**/*', path: path.join(dir, 'sub', 'secrets') }));
-  assertAllowed(advisor('Glob', { pattern: 'plan.md', path: dir }));
+  // A secret-like folder anywhere in the tree refuses the call, whatever the pattern.
+  assertBlocked(advisor('Glob', { pattern: 'plan.md', path: dir }));
+  assertAllowed(advisor('Read', { file_path: path.join(dir, 'plan.md') }));
 });
 
 test('hidden secret files (.env) are found by the scan, not only visible ones', () => {
@@ -526,4 +528,168 @@ test('a symlinked folder that a search could follow is refused', (t) => {
 test('a folder that contains a credential folder is refused for Glob too', () => {
   assertBlocked(advisor('Glob', { pattern: '*.md', path: HOME }));
   assertBlocked(advisor('Glob', { pattern: '**/*.md', path: CLAUDE }));
+});
+
+// ---- regression (2nd review): secret folders block regardless of filter ------
+
+const SECRET_DIR_NAMES = ['secrets', 'secret', 'credentials', 'Credentials', 'creds', 'api-keys', 'private-keys', 'recovery-codes', '.git', 'team.secrets', 'github-tokens'];
+const MIXED_FILES = ['data.json', 'keys.yaml', 'blob.bin', 'notes.txt', 'readme.md', 'config', 'x.ts', 'noext'];
+const FILTERS = [
+  { type: 'md' }, { type: 'ts' }, { type: 'txt' }, { type: 'sql' },
+  { glob: '**/*.md' }, { glob: '*.md' }, { glob: '**/*.{ts,tsx}' }, { glob: 'plan.md' }, { glob: '**/*.csv' },
+];
+
+SECRET_DIR_NAMES.forEach((dname, i) => {
+  test(`secret folder "${dname}" with mixed files blocks every Grep filter and Glob pattern`, () => {
+    const root = path.join(FIX, 'secretdirs', `case-${i}`);
+    mk(path.relative(FIX, path.join(root, 'plan.md')));
+    // The secret folder holds only files that do NOT match most filters.
+    for (const f of MIXED_FILES) mk(path.relative(FIX, path.join(root, 'deep', 'er', dname, f)));
+    for (const flt of FILTERS) {
+      const r = decide(advisor('Grep', { pattern: 'x', path: root, ...flt }));
+      assert.equal(r.block, true, `Grep ${JSON.stringify(flt)} must be refused`);
+      assert.ok(!r.reason.includes('deep') && !r.reason.includes(FIX) && !r.reason.includes(`${dname}/`), 'reason must not reveal the path');
+    }
+    for (const pattern of ['plan.md', '*.md', '**/*.csv', 'nothing-matches-this', '**/*']) {
+      assertBlocked(advisor('Glob', { pattern, path: root }), {}, `Glob ${pattern}`);
+    }
+    // Searching a sibling folder that does not contain it is fine.
+    mk(path.relative(FIX, path.join(root, 'clean', 'ok.md')));
+    assertAllowed(advisor('Grep', { pattern: 'x', path: path.join(root, 'clean'), type: 'md' }));
+    // Reads and searches inside the secret folder itself are refused.
+    assertBlocked(advisor('Read', { file_path: path.join(root, 'deep', 'er', dname, 'readme.md') }));
+    assertBlocked(advisor('Grep', { pattern: 'x', path: path.join(root, 'deep', 'er', dname), type: 'md' }));
+  });
+});
+
+test('a secret folder that is empty or holds only folders still blocks', () => {
+  const root = path.join(FIX, 'emptysecret');
+  mk('emptysecret/plan.md');
+  fs.mkdirSync(path.join(root, 'a', 'credentials', 'b'), { recursive: true });
+  assertBlocked(advisor('Grep', { pattern: 'x', path: root, type: 'md' }));
+  assertBlocked(advisor('Glob', { pattern: '*.md', path: root }));
+});
+
+test('ordinary folders whose names only contain secret letters do not block', () => {
+  const root = path.join(FIX, 'lookalikes');
+  for (const d of ['secretary', 'credentialing', 'tokenomics', 'privacy', 'private', 'forgot-password', 'passwords-ui']) {
+    mk(`lookalikes/${d}/page.md`);
+  }
+  assertAllowed(advisor('Grep', { pattern: 'x', path: root, type: 'md' }));
+  assertAllowed(advisor('Glob', { pattern: '**/*.md', path: root }));
+});
+
+// ---- regression (2nd review): Windows junctions and reparse points -----------
+
+test('this platform reports a junction as a link (Dirent and lstat)', (t) => {
+  if (process.platform !== 'win32') return t.skip('Windows only');
+  const root = path.join(FIX, 'jprobe');
+  fs.mkdirSync(path.join(root, 'target'), { recursive: true });
+  fs.symlinkSync(path.join(root, 'target'), path.join(root, 'j'), 'junction');
+  const ent = fs.readdirSync(root, { withFileTypes: true }).find((e) => e.name === 'j');
+  assert.equal(ent.isSymbolicLink(), true, 'Dirent.isSymbolicLink for a junction');
+  assert.equal(ent.isDirectory(), false);
+  assert.equal(fs.lstatSync(path.join(root, 'j')).isSymbolicLink(), true, 'lstat for a junction');
+  assert.notEqual(fs.realpathSync.native(path.join(root, 'j')).toLowerCase(), path.join(root, 'j').toLowerCase(), 'realpath leaves the junction');
+});
+
+function junctionCase(name) {
+  const root = path.join(FIX, name);
+  mk(`${name}/plan.md`);
+  mk(`${name}-outside/notes.md`);
+  try {
+    fs.symlinkSync(path.join(FIX, `${name}-outside`), path.join(root, 'deep', 'linked'), 'junction');
+  } catch {
+    fs.mkdirSync(path.join(root, 'deep'), { recursive: true });
+    fs.symlinkSync(path.join(FIX, `${name}-outside`), path.join(root, 'deep', 'linked'), 'junction');
+  }
+  return root;
+}
+
+test('a junction anywhere in the tree refuses Grep and Glob whatever the filter', (t) => {
+  if (process.platform !== 'win32') return t.skip('Windows only');
+  const root = junctionCase('junctions');
+  for (const flt of FILTERS) assertBlocked(advisor('Grep', { pattern: 'x', path: root, ...flt }), {}, JSON.stringify(flt));
+  for (const pattern of ['plan.md', '*.md', '**/*']) assertBlocked(advisor('Glob', { pattern, path: root }), {}, pattern);
+});
+
+test('a junction as the search root is resolved and checked at its target', (t) => {
+  if (process.platform !== 'win32') return t.skip('Windows only');
+  mk('jroot-target/secrets/x.txt');
+  mk('jroot-target/plan.md');
+  fs.mkdirSync(path.join(FIX, 'jroot'), { recursive: true });
+  fs.symlinkSync(path.join(FIX, 'jroot-target'), path.join(FIX, 'jroot', 'door'), 'junction');
+  assertBlocked(advisor('Grep', { pattern: 'x', path: path.join(FIX, 'jroot', 'door'), type: 'md' }));
+  // A junction pointing straight into a credential folder is refused by path.
+  assertBlocked(advisor('Read', { file_path: path.join(FIX, 'jroot', 'door', 'secrets', 'x.txt') }));
+});
+
+test('a reparse point that Node does not report as a link is caught by realpath', () => {
+  // Simulates e.g. a volume mount point or another redirecting reparse point
+  // that a future Node/libuv might classify as a plain folder.
+  const root = path.join(FIX, 'fakereparse');
+  mk('fakereparse/plan.md');
+  mk('fakereparse/inner/ok.md');
+  const inner = path.join(root, 'inner').replace(/\\/g, '/');
+  _setScanFsForTests({
+    readdirSync: fs.readdirSync,
+    realpathSync: {
+      native: (p) => (String(p).replace(/\\/g, '/').toLowerCase() === inner.toLowerCase() ? path.join(FIX, 'elsewhere') : fs.realpathSync.native(p)),
+    },
+  });
+  try {
+    const r = decide(advisor('Grep', { pattern: 'x', path: root, type: 'md' }));
+    assert.equal(r.block, true);
+    assert.match(r.reason, /reparse point/);
+    assertBlocked(advisor('Glob', { pattern: '**/*.md', path: root }));
+  } finally {
+    _setScanFsForTests(null);
+  }
+  assertAllowed(advisor('Grep', { pattern: 'x', path: root, type: 'md' }));
+});
+
+test('a file the search could reach that resolves elsewhere is refused', () => {
+  const root = path.join(FIX, 'fakefilelink');
+  mk('fakefilelink/notes.md');
+  const target = path.join(root, 'notes.md').replace(/\\/g, '/').toLowerCase();
+  _setScanFsForTests({
+    readdirSync: fs.readdirSync,
+    realpathSync: { native: (p) => (String(p).replace(/\\/g, '/').toLowerCase() === target ? path.join(FIX, 'other.md') : fs.realpathSync.native(p)) },
+  });
+  try {
+    assertBlocked(advisor('Grep', { pattern: 'x', path: root, type: 'md' }));
+    assertAllowed(advisor('Grep', { pattern: 'x', path: root, type: 'ts' }), {}, 'file not reachable by this filter');
+  } finally {
+    _setScanFsForTests(null);
+  }
+});
+
+test('an entry that is neither a file nor a folder is refused', () => {
+  const root = path.join(FIX, 'oddentry');
+  mk('oddentry/plan.md');
+  _setScanFsForTests({
+    readdirSync: (d, o) => {
+      const real = fs.readdirSync(d, o);
+      return real.concat([{ name: 'weird', isSymbolicLink: () => false, isDirectory: () => false, isFile: () => false }]);
+    },
+    realpathSync: fs.realpathSync,
+  });
+  try {
+    assertBlocked(advisor('Grep', { pattern: 'x', path: root, type: 'md' }));
+  } finally {
+    _setScanFsForTests(null);
+  }
+});
+
+test('real symbolic links (needs Developer Mode or admin) are refused', (t) => {
+  const root = path.join(FIX, 'symlinks');
+  mk('symlinks/plan.md');
+  mk('symlinks-target/ok.md');
+  try {
+    fs.symlinkSync(path.join(FIX, 'symlinks-target'), path.join(root, 'dirlink'), 'dir');
+  } catch (e) {
+    return t.skip(`cannot create a symbolic link here (${e.code}); junction and simulated reparse tests cover detection`);
+  }
+  assertBlocked(advisor('Grep', { pattern: 'x', path: root, type: 'md' }));
+  assertBlocked(advisor('Glob', { pattern: '*.md', path: root }));
 });

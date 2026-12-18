@@ -229,9 +229,16 @@ function isDirectory(p, cwd) {
 // (or sits in a secret-like folder). The walk deliberately over-approximates
 // what the tool would return: it includes hidden and git-ignored files, it
 // matches only the last part of a glob against file names, and it gives up
-// (refuses) on any link or junction, unreadable folders or very large trees.
+// (refuses) on any secret-like folder, any link, junction or reparse point,
+// unreadable folders or very large trees.
 
 let MAX_SCAN_ENTRIES = 30000;
+// The scan's file-system calls go through this object so tests can simulate
+// a reparse point that Node does not report as a link.
+let scanFs = fs;
+function _setScanFsForTests(impl) {
+  scanFs = impl || fs;
+}
 // Tests only: lower the cap so the over-cap refusal can be exercised.
 function _setMaxScanEntriesForTests(n) {
   MAX_SCAN_ENTRIES = n;
@@ -299,6 +306,32 @@ function typeMatcher(type) {
 
 // Walk a folder; returns null if no reachable file is secret, else a reason.
 // The reason never names the file, so a refusal does not leak names either.
+//
+// Rules, all fail closed:
+// - A folder with a secret-like name (secrets/, credentials/, .git/ ...)
+//   anywhere in the tree refuses the call outright, whatever the Grep type,
+//   glob or Glob pattern. Files in it are never left to the name filter.
+// - A file with a secret-like name refuses the call if the search could
+//   reach it (its name passes the type/glob filter, which over-approximates).
+// - Any link or reparse point refuses the call. Two independent checks:
+//   Node's own classification (Dirent.isSymbolicLink, which on Windows also
+//   reports junctions and volume mount points), and realpath: every folder
+//   entered, and every file the search could reach, must resolve to its own
+//   path. The second catches a redirecting reparse point that Node does not
+//   classify as a link.
+// - Entries that are neither a plain file nor a plain folder refuse the call.
+function samePath(a, b) {
+  return a.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() === b.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+function resolvesToItself(p) {
+  try {
+    return samePath(scanFs.realpathSync.native(p), p);
+  } catch {
+    return false;
+  }
+}
+
 function scanReason(root, cwd, matches) {
   let start;
   try {
@@ -308,14 +341,16 @@ function scanReason(root, cwd, matches) {
   }
   const roots = secretRoots();
   const claude = claudeAllowed();
-  const stack = [{ dir: start, secretParent: false }];
+  const LINK = 'that folder contains a link, junction or other reparse point that cannot be checked for secret files; search a narrower folder';
+  const SECRET_DIR = 'that folder contains a folder with a secret-like name; search a narrower folder';
+  const stack = [start];
   let seen = 0;
   let hits = 0;
   while (stack.length) {
-    const { dir, secretParent } = stack.pop();
+    const dir = stack.pop();
     let entries;
     try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
+      entries = scanFs.readdirSync(dir, { withFileTypes: true });
     } catch (e) {
       return 'part of that folder could not be read to check it for secret files; search a narrower folder';
     }
@@ -324,26 +359,27 @@ function scanReason(root, cwd, matches) {
         return `that folder is too large to check for secret files (over ${MAX_SCAN_ENTRIES} entries); search a narrower folder`;
       }
       const full = `${dir}/${ent.name}`;
-      const secret = secretParent || isSecretName(ent.name, { isDir: ent.isDirectory() });
-      if (ent.isSymbolicLink()) {
-        // Links and junctions may point anywhere; what is behind them cannot
-        // be verified, so any link inside the searched folder is refused.
-        return 'that folder contains a link or junction that cannot be checked for secret files; search a narrower folder';
-      }
+      if (ent.isSymbolicLink()) return LINK;
       if (ent.isDirectory()) {
+        if (isSecretName(ent.name, { isDir: true })) return SECRET_DIR;
         const n = full.toLowerCase();
         if (roots.some((r) => within(n, r)) || (within(n, claude.root) && !claude.allowed.some((a) => within(n, a) || within(a, n)))) {
           // A credential folder or protected part of ~/.claude inside the search.
           return 'that folder contains a credential or protected ~/.claude folder; search a narrower folder';
         }
-        stack.push({ dir: full, secretParent: secret });
-      } else if (secret && matches(ent.name)) {
-        hits++;
+        if (!resolvesToItself(full)) return LINK;
+        stack.push(full);
+      } else if (ent.isFile()) {
+        if (!matches(ent.name)) continue; // the search cannot reach this file
+        if (isSecretName(ent.name)) hits++;
+        else if (!resolvesToItself(full)) return LINK;
+      } else {
+        return 'that folder contains an entry that is neither a plain file nor a folder; search a narrower folder';
       }
     }
   }
   return hits > 0
-    ? `the search would reach ${hits} file(s) with secret-like names or in secret-like folders; search a narrower folder or pattern`
+    ? `the search would reach ${hits} file(s) with secret-like names; search a narrower folder or pattern`
     : null;
 }
 
@@ -475,4 +511,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { decide, isAdvisorType, isPluginAdvisorSpawn, isSecretName, nameMatcher, secretReason, normalise, _setMaxScanEntriesForTests };
+module.exports = { decide, isAdvisorType, isPluginAdvisorSpawn, isSecretName, nameMatcher, secretReason, normalise, _setMaxScanEntriesForTests, _setScanFsForTests };
