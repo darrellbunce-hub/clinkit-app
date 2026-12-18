@@ -633,6 +633,7 @@ test('a reparse point that Node does not report as a link is caught by realpath'
   const inner = path.join(root, 'inner').replace(/\\/g, '/');
   _setScanFsForTests({
     readdirSync: fs.readdirSync,
+    lstatSync: fs.lstatSync,
     realpathSync: {
       native: (p) => (String(p).replace(/\\/g, '/').toLowerCase() === inner.toLowerCase() ? path.join(FIX, 'elsewhere') : fs.realpathSync.native(p)),
     },
@@ -654,6 +655,7 @@ test('a file the search could reach that resolves elsewhere is refused', () => {
   const target = path.join(root, 'notes.md').replace(/\\/g, '/').toLowerCase();
   _setScanFsForTests({
     readdirSync: fs.readdirSync,
+    lstatSync: fs.lstatSync,
     realpathSync: { native: (p) => (String(p).replace(/\\/g, '/').toLowerCase() === target ? path.join(FIX, 'other.md') : fs.realpathSync.native(p)) },
   });
   try {
@@ -672,6 +674,7 @@ test('an entry that is neither a file nor a folder is refused', () => {
       const real = fs.readdirSync(d, o);
       return real.concat([{ name: 'weird', isSymbolicLink: () => false, isDirectory: () => false, isFile: () => false }]);
     },
+    lstatSync: fs.lstatSync,
     realpathSync: fs.realpathSync,
   });
   try {
@@ -692,4 +695,119 @@ test('real symbolic links (needs Developer Mode or admin) are refused', (t) => {
   }
   assertBlocked(advisor('Grep', { pattern: 'x', path: root, type: 'md' }));
   assertBlocked(advisor('Glob', { pattern: '*.md', path: root }));
+});
+
+// ---- regression (3rd review): the search root itself is a link --------------
+const advisorAt = (cwd, t, i) => call(t, i, { agent_type: 'c-level-agents:cs-cfo-advisor', agent_id: 'a1b2c3', cwd });
+
+// The junction/link targets below hold only clean files, so a refusal can only
+// come from the root being a reparse point, not from what lies behind it.
+
+function cleanTarget(name) {
+  mk(`${name}/plan.md`);
+  mk(`${name}/notes/summary.md`);
+  mk(`${name}/src/index.ts`);
+  return path.join(FIX, name);
+}
+
+test('control: the clean target folders are allowed when searched directly', () => {
+  const target = cleanTarget('rootlink-clean');
+  assertAllowed(advisor('Grep', { pattern: 'x', path: target, type: 'md' }));
+  assertAllowed(advisor('Grep', { pattern: 'x', path: target, glob: '**/*.md' }));
+  assertAllowed(advisor('Glob', { pattern: '**/*.md', path: target }));
+  assertAllowed(advisor('Glob', { pattern: '*.md', path: target }));
+});
+
+function junctionRoot(name) {
+  const target = cleanTarget(`${name}-target`);
+  fs.mkdirSync(path.join(FIX, name), { recursive: true });
+  const door = path.join(FIX, name, 'door');
+  fs.symlinkSync(target, door, 'junction');
+  return { target, door };
+}
+
+test('Grep whose search root is a junction to clean files is refused', (t) => {
+  if (process.platform !== 'win32') return t.skip('Windows only');
+  const { door } = junctionRoot('jroot-grep');
+  for (const flt of [{ type: 'md' }, { type: 'ts' }, { glob: '**/*.md' }, { glob: 'plan.md' }]) {
+    const r = decide(advisor('Grep', { pattern: 'x', path: door, ...flt }));
+    assert.equal(r.block, true, `Grep ${JSON.stringify(flt)} through a junction root`);
+    assert.match(r.reason, /reparse point/);
+  }
+  // Spellings that resolve to the same junction are refused too.
+  for (const p of [`${door}\\`, `${door}/.`, `${door}.`, door.toUpperCase(), door.replace(/\\/g, '/')]) {
+    assertBlocked(advisor('Grep', { pattern: 'x', path: p, type: 'md' }), {}, p);
+  }
+  // Relative to cwd, and as the default (cwd) root.
+  assertBlocked(advisorAt(path.join(FIX, 'jroot-grep'), 'Grep', { pattern: 'x', path: 'door', type: 'md' }));
+  assertBlocked(advisorAt(door, 'Grep', { pattern: 'x', type: 'md' }));
+});
+
+test('Glob whose search root is a junction to clean files is refused', (t) => {
+  if (process.platform !== 'win32') return t.skip('Windows only');
+  const { door } = junctionRoot('jroot-glob');
+  for (const pattern of ['*.md', '**/*.md', 'plan.md', '**/*']) {
+    const r = decide(advisor('Glob', { pattern, path: door }));
+    assert.equal(r.block, true, `Glob ${pattern} through a junction root`);
+    assert.match(r.reason, /reparse point/);
+  }
+  assertBlocked(advisorAt(door, 'Glob', { pattern: '*.md' }));
+});
+
+test('a search root below a junction (an ancestor redirects) is refused', (t) => {
+  if (process.platform !== 'win32') return t.skip('Windows only');
+  const { door } = junctionRoot('jroot-below');
+  assertBlocked(advisor('Grep', { pattern: 'x', path: path.join(door, 'notes'), type: 'md' }));
+  assertBlocked(advisor('Glob', { pattern: '*.md', path: path.join(door, 'notes') }));
+});
+
+test('a real symbolic link as the search root is refused (needs Developer Mode or admin)', (t) => {
+  const target = cleanTarget('slroot-target');
+  fs.mkdirSync(path.join(FIX, 'slroot'), { recursive: true });
+  const link = path.join(FIX, 'slroot', 'door');
+  try {
+    fs.symlinkSync(target, link, 'dir');
+  } catch (e) {
+    return t.skip(`cannot create a symbolic link here (${e.code}); covered by the simulated-link test below`);
+  }
+  assertBlocked(advisor('Grep', { pattern: 'x', path: link, type: 'md' }));
+  assertBlocked(advisor('Glob', { pattern: '*.md', path: link }));
+});
+
+test('a search root that is a link, simulated (runs everywhere)', () => {
+  const target = cleanTarget('fakeroot-target');
+  const asWritten = target.replace(/\\/g, '/').toLowerCase();
+  const fake = (mode) => ({
+    readdirSync: fs.readdirSync,
+    lstatSync: (p) => {
+      const st = fs.lstatSync(p);
+      if (mode === 'lstat' && String(p).replace(/\\/g, '/').toLowerCase() === asWritten) {
+        return Object.assign(Object.create(Object.getPrototypeOf(st)), st, { isSymbolicLink: () => true });
+      }
+      return st;
+    },
+    realpathSync: {
+      native: (p) => (mode === 'realpath' && String(p).replace(/\\/g, '/').toLowerCase() === asWritten ? path.join(FIX, 'elsewhere') : fs.realpathSync.native(p)),
+    },
+  });
+  for (const mode of ['lstat', 'realpath']) {
+    _setScanFsForTests(fake(mode));
+    try {
+      assertBlocked(advisor('Grep', { pattern: 'x', path: target, type: 'md' }), {}, `Grep, ${mode}`);
+      assertBlocked(advisor('Glob', { pattern: '*.md', path: target }), {}, `Glob, ${mode}`);
+    } finally {
+      _setScanFsForTests(null);
+    }
+  }
+  assertAllowed(advisor('Grep', { pattern: 'x', path: target, type: 'md' }));
+});
+
+test('ordinary, non-linked search roots keep working (real repo folders)', () => {
+  const repo = path.join(__dirname, '..', '..');
+  assertAllowed(advisor('Grep', { pattern: 'x', path: path.join(repo, 'docs'), type: 'md' }));
+  assertAllowed(advisor('Glob', { pattern: '**/*.md', path: path.join(repo, 'docs') }));
+  assertAllowed(advisorAt(repo, 'Grep', { pattern: 'x', path: 'docs', glob: '**/*.md' }));
+  assertAllowed(advisorAt(path.join(repo, 'docs'), 'Grep', { pattern: 'x', type: 'md' }));
+  // A plain file as the Grep target is checked like a Read, not scanned.
+  assertAllowed(advisor('Grep', { pattern: 'x', path: path.join(repo, 'docs', 'agents', 'advisor-guard.md') }));
 });

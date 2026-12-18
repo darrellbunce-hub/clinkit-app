@@ -125,18 +125,30 @@ only kind of reparse point, so the guard uses two independent checks:
    redirecting reparse point that a future Node version did not classify as a
    link would fail this check.
 
-Either check refuses the call. A junction or link given as the search root
-itself is resolved first, and its target is then checked like any other
-path, so a junction into a credential folder is refused by path.
+Either check refuses the call.
+
+**The search root itself.** Path checks resolve links (`realpath`) so that a
+link cannot disguise a secret path, but that would also hide a root that is
+itself a link. So before resolving, the scan checks the root **as written**:
+it is refused if `lstat` reports it as a link or junction, or if its realpath
+differs from the path as written (some folder on the way to it redirects).
+This does not depend on what the target contains: a junction to a folder of
+ordinary files is refused. Searching the real folder directly works.
 
 What is tested, and what is not:
 
 - Junctions: tested for real (created without admin rights), anywhere in the
-  tree, under every Grep filter and Glob pattern, and as the search root.
+  tree, under every Grep filter and Glob pattern. As the search root, for Grep
+  and Glob, with a target holding only clean files, written several ways
+  (trailing slash, `.`, trailing dot, other case, forward slashes, relative,
+  as the default cwd), and for a root below a junction.
+- Root checks without real links: a root that `lstat` reports as a link, and
+  a root whose realpath differs, both simulated so they run on any machine.
 - Realpath check: tested by simulating a folder and a file that resolve
   elsewhere while not being reported as links.
 - Symbolic links: creating one needs Developer Mode or admin rights, which
-  this machine does not have, so that test is skipped here. It runs where links
+  this machine does not have, so both real-symlink tests (inside the tree and
+  as the search root) are skipped here. It runs where links
   can be created. Detection relies on the same `isSymbolicLink()` path as
   junctions, plus the realpath check.
 - Not detectable: **hard links**. A hard link is an ordinary second name for
@@ -419,6 +431,9 @@ folder name under `%LOCALAPPDATA%\Claude-Data\…\claude-code\`):
 - Grep and Glob over very large folders (over 30,000 entries), and over the
   root of a normal checkout (its `.git` folder), are refused.
 - Hard links cannot be detected (see the reparse-point section).
+- A search root reached through any redirect is refused, including a `subst`
+  drive, a mapped drive or an 8.3 short name (`C:\PROGRA~1`): search the real
+  long path instead.
 - The folder is checked when the call is made. A file created between the
   check and the search is not seen; advisors cannot create files, but other
   processes can.

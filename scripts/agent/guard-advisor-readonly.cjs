@@ -64,7 +64,9 @@ function env(name, fallback) {
   return typeof v === 'string' && v.trim() !== '' ? v : fallback;
 }
 
-function normalise(p, cwd) {
+// The absolute path as written (no links resolved), with Windows' trailing
+// dot/space stripping applied, original case kept. Throws on refused forms.
+function expandPath(p, cwd) {
   let s = String(p).trim();
   if (s === '') throw new Error('empty path');
   if (/[\x00-\x1f]/.test(s)) throw new Error('control character in path');
@@ -77,7 +79,16 @@ function normalise(p, cwd) {
   if (s === '~' || s.startsWith('~/') || s.startsWith('~\\')) s = path.join(os.homedir(), s.slice(1));
   s = s.replace(/%([a-z_]+)%/gi, (m, v) => env(v.toUpperCase(), m));
   const base = typeof cwd === 'string' && cwd.trim() !== '' ? cwd : process.cwd();
-  let abs = path.resolve(base, s);
+  return path
+    .resolve(base, s)
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg, i) => (i === 0 ? seg : seg.replace(/[. ]+$/, '')))
+    .join('/');
+}
+
+function normalise(p, cwd) {
+  let abs = expandPath(p, cwd);
   try {
     abs = fs.realpathSync.native(abs);
   } catch {
@@ -333,15 +344,30 @@ function resolvesToItself(p) {
 }
 
 function scanReason(root, cwd, matches) {
+  const LINK = 'that folder contains a link, junction or other reparse point that cannot be checked for secret files; search a narrower folder';
   let start;
+  let asWritten;
   try {
+    asWritten = expandPath(root, cwd);
     start = normalise(root, cwd);
   } catch (e) {
     return `the folder could not be checked (${e.message})`;
   }
+  // The search root itself, checked as written, before realpath hides it:
+  // refused if it is a link or junction, or if any part of the path leading to
+  // it redirects elsewhere (its realpath differs from the path as written).
+  try {
+    if (scanFs.lstatSync(asWritten).isSymbolicLink()) {
+      return 'the search folder is itself a link, junction or other reparse point; search the real folder instead';
+    }
+  } catch {
+    return 'the search folder could not be checked; search a narrower folder';
+  }
+  if (!resolvesToItself(asWritten)) {
+    return 'the path to the search folder goes through a link, junction or other reparse point; search the real folder instead';
+  }
   const roots = secretRoots();
   const claude = claudeAllowed();
-  const LINK = 'that folder contains a link, junction or other reparse point that cannot be checked for secret files; search a narrower folder';
   const SECRET_DIR = 'that folder contains a folder with a secret-like name; search a narrower folder';
   const stack = [start];
   let seen = 0;
